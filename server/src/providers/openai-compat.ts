@@ -15,6 +15,16 @@ import { recordQuotaObservationsFromResponse, type QuotaObservationContext } fro
 import { providerTimeoutMs } from '../lib/provider-timeout.js';
 import { isAbortLikeError } from '../lib/error-classify.js';
 
+/** True when the provider's base URL points at opencode.ai — the only host
+ * that expects the `x-opencode-session` correlation header. */
+function isOpencodeAiHost(baseUrl: string): boolean {
+  try {
+    return new URL(baseUrl).hostname === 'opencode.ai';
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Generic provider for platforms that use an OpenAI-compatible API.
  * Covers: Groq, Cerebras, NVIDIA NIM, Mistral, OpenRouter,
@@ -34,6 +44,10 @@ export class OpenAICompatProvider extends BaseProvider {
    * `400 This model only supports single tool-calls at once!`. When set, pin
    * parallel_tool_calls to false whenever tools are in play. See issue #255. */
   private readonly forceSingleToolCall: boolean;
+  /** When the provider's base URL host is opencode.ai, every chat-completion
+   * request carries this stable UUID so the gateway can correlate a session's
+   * calls. Generated once per provider instance (crypto.randomUUID()). */
+  private readonly opencodeSessionId?: string;
 
   constructor(opts: {
     platform: Platform;
@@ -55,6 +69,7 @@ export class OpenAICompatProvider extends BaseProvider {
     this.timeoutMs = providerTimeoutMs(opts.platform, opts.timeoutMs ?? 60_000);
     this.keyless = opts.keyless ?? false;
     this.forceSingleToolCall = opts.forceSingleToolCall ?? false;
+    this.opencodeSessionId = isOpencodeAiHost(opts.baseUrl) ? crypto.randomUUID() : undefined;
   }
 
   /** Resolve the parallel_tool_calls flag to send upstream. For providers that
@@ -115,10 +130,22 @@ export class OpenAICompatProvider extends BaseProvider {
   }
 
   /** Keyless providers (Kilo's anonymous free tier) must send NO Authorization
-   * header — a stored sentinel like `Bearer no-key` could be treated as an
-   * invalid key. Everyone else sends the bearer as usual. */
+     * header — a stored sentinel like `Bearer no-key` could be treated as an
+     * invalid key. Everyone else sends the bearer as usual. */
   private authHeader(apiKey: string): Record<string, string> {
     return this.keyless ? {} : { 'Authorization': `Bearer ${apiKey}` };
+  }
+
+  /** Build the per-request headers, folding in the opencode.ai session UUID
+   * when this provider targets that host. Other hosts: byte-for-byte unchanged. */
+  private requestHeaders(apiKey: string): Record<string, string> {
+    const headers: Record<string, string> = {
+      ...this.authHeader(apiKey),
+      'Content-Type': 'application/json',
+      ...this.extraHeaders,
+    };
+    if (this.opencodeSessionId) headers['x-opencode-session'] = this.opencodeSessionId;
+    return headers;
   }
 
   /** Requesty's Leanstral route rejects greedy sampling when temperature=0.
@@ -189,11 +216,7 @@ export class OpenAICompatProvider extends BaseProvider {
     const sampling = this.samplingForModel(modelId, options);
     const res = await this.fetchWithTimeout(`${this.baseUrl}/chat/completions`, {
       method: 'POST',
-      headers: {
-        ...this.authHeader(apiKey),
-        'Content-Type': 'application/json',
-        ...this.extraHeaders,
-      },
+      headers: this.requestHeaders(apiKey),
       body: JSON.stringify({
         model: modelId,
         messages: this.messagesForPlatform(messages),
@@ -308,11 +331,7 @@ export class OpenAICompatProvider extends BaseProvider {
     const sampling = this.samplingForModel(modelId, options);
     const res = await this.fetchWithTimeout(`${this.baseUrl}/chat/completions`, {
       method: 'POST',
-      headers: {
-        ...this.authHeader(apiKey),
-        'Content-Type': 'application/json',
-        ...this.extraHeaders,
-      },
+      headers: this.requestHeaders(apiKey),
       body: JSON.stringify({
         model: modelId,
         messages: this.messagesForPlatform(messages),
