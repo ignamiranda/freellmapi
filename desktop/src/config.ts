@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { app } from 'electron';
+import type { GpuRecoveryState } from './gpu-recovery.js';
 
 export interface DesktopConfig {
   port?: number;
@@ -11,6 +12,21 @@ export interface DesktopConfig {
   // on the LAN / Tailscale can reach it (#442, #418). Off by default: exposes
   // the API, guarded only by the unified key. Applied at next server start.
   lanAccess?: boolean;
+  // App version the "macOS is hiding your menu-bar icon" notice was last shown
+  // for (#807). Explaining the fix once per version is enough; the tray can stay
+  // hidden for as long as the user wants it hidden.
+  trayHiddenNoticeVersion?: string;
+  // Show the app in the Dock as well as the menu bar. On by default: the tray
+  // icon alone is a poor "is it running?" signal, and macOS 26 can hide it
+  // outright (#807). Users who want the lean menu-bar-only look turn it off.
+  showInDock?: boolean;
+  // Set once the dashboard has been opened at startup to show a first-time
+  // Windows user the app is running; the tray icon starts out hidden in the
+  // overflow flyout there (#1353).
+  launchDashboardShown?: boolean;
+  // Windows GPU-process recovery step for one app version (#1759). See
+  // gpu-recovery.ts.
+  gpuRecovery?: GpuRecoveryState;
 }
 
 function configPath(): string {

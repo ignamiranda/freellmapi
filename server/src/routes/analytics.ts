@@ -2,18 +2,54 @@ import { Router } from 'express';
 import type { Request, Response } from 'express';
 import { getDb } from '../db/index.js';
 import { FALLBACK_INPUT_PER_M, FALLBACK_OUTPUT_PER_M } from '../db/model-pricing.js';
+import { providerIdFor, providerDisplayName } from '../lib/provider-identity.js';
+import { normalizeBaseUrl } from '../lib/endpoint-scope.js';
+import { searchAnalytics, type SearchAnalyticsRange } from '../services/search.js';
 
 export const analyticsRouter = Router();
+
+// The endpoint identity of a request, in SQL: the serving key's base_url, ''
+// when the key is gone or carries none (every catalog key). Custom endpoints
+// all share the platform id 'custom' (services/custom-endpoint.ts), so any
+// view that groups by `platform` alone collapses every relay into one row and
+// the operator cannot tell which endpoint did what (#889) — this expression is
+// the second half of the grouping key everywhere that matters.
+//
+// rtrim/trim mirror lib/endpoint-scope.normalizeBaseUrl so the SQL side agrees
+// with the ids providerIdFor() builds: keys.ts normalizes base_url on write,
+// but rows stored before it did would otherwise split one endpoint in two.
+// Requires the query to LEFT JOIN api_keys as `k`.
+const ENDPOINT_ID_SQL = "COALESCE(rtrim(trim(k.base_url), '/'), '')";
 
 // Format UTC timestamps the same way SQLite stores created_at text values.
 const toSqliteDateTime = (timestamp: number) =>
     new Date(timestamp).toISOString().slice(0, 19).replace('T', ' ');
+
+// First value only — Express hands back an array for a repeated query param,
+// and a repeated filter is a client bug, not two filters. Same contract as
+// routes/logs.ts.
+function firstParam(value: unknown): string | undefined {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value) && typeof value[0] === 'string') return value[0];
+  return undefined;
+}
+
+// The lower-bound a range translates to. `range=all` maps to a floor older than
+// any real row, so every `created_at >= ?` / `hour >= ?` below keeps matching
+// the full retained history without branching a single query — the same "no
+// cutoff" result searchAnalytics('all') reaches by dropping its WHERE
+// (services/search.ts). The /summary headline totals for `all` come from the
+// unpruned lifetime counters in `settings` instead (see readLifetimeTotals),
+// so they stay exact even past the raw/hourly prune horizon.
+const ALL_TIME_SINCE = '0000-01-01 00:00:00';
 
 // Return the rolling cutoff timestamp for the selected analytics range.
 function getSinceTimestamp(range: string): string {
   const now = Date.now();
 
   switch (range) {
+    case 'all':
+      return ALL_TIME_SINCE;
     case '24h':
       return toSqliteDateTime(now - 24 * 60 * 60 * 1000);
     case '30d':
@@ -67,7 +103,36 @@ function readLifetimeSettings() {
   return row?.value ?? null;
 }
 
+// Lifetime counters written by lib/request-log.ts on every logged request and
+// never pruned (unlike `requests` and `request_hourly`). They are the only
+// source that stays exact for `range=all`, so the summary headline reads them
+// there. Absent on an install that has not logged since the aggregate migration
+// landed — treat a missing key as 0.
+function readLifetimeTotals() {
+  const db = getDb();
+  const rows = db.prepare(`
+    SELECT key, value FROM settings
+    WHERE key IN ('total_requests', 'total_input_tokens', 'total_output_tokens')
+  `).all() as Array<{ key: string; value: string }>;
+  const totals = new Map(rows.map(r => [r.key, Number(r.value) || 0]));
+  return {
+    requests: totals.get('total_requests') ?? 0,
+    inputTokens: totals.get('total_input_tokens') ?? 0,
+    outputTokens: totals.get('total_output_tokens') ?? 0,
+  };
+}
+
 // Summary stats
+// Web searches (#1174) live in their own log (search_requests), so they never
+// show up in the chat totals above; the dashboard's search cards read this.
+const SEARCH_RANGES: readonly SearchAnalyticsRange[] = ['24h', '7d', '30d', '90d', 'all'];
+
+analyticsRouter.get('/search', (req: Request, res: Response) => {
+  const raw = typeof req.query.range === 'string' ? req.query.range : '7d';
+  const range = (SEARCH_RANGES as readonly string[]).includes(raw) ? raw as SearchAnalyticsRange : '7d';
+  res.json(searchAnalytics(range));
+});
+
 analyticsRouter.get('/summary', (req: Request, res: Response) => {
   const range = (req.query.range as string) ?? '7d';
   const since = getSinceTimestamp(range);
@@ -81,7 +146,17 @@ analyticsRouter.get('/summary', (req: Request, res: Response) => {
   // only reported for ranges where recent activity still exists. The aggregate
   // is the source of truth for headline numbers.
   const aggregate = readAggregateSince(since);
-  const totalRequests = aggregate.total_requests ?? 0;
+  const lifetime = readLifetimeTotals();
+  const isAllTime = range === 'all';
+  // Headline totals. `range=all` reads the unpruned lifetime counters from
+  // `settings` so the numbers stay exact past the raw/hourly prune horizon;
+  // every bounded range reads the durable `request_hourly` aggregate for that
+  // window. Everything below that needs per-row detail (latency, savings,
+  // pins, request-type split) stays on the raw table and is therefore bounded
+  // by retention for `all` too — see the endpoint comment on getSinceTimestamp.
+  const totalRequests = isAllTime ? lifetime.requests : (aggregate.total_requests ?? 0);
+  const totalInputTokens = isAllTime ? lifetime.inputTokens : (aggregate.total_input_tokens ?? 0);
+  const totalOutputTokens = isAllTime ? lifetime.outputTokens : (aggregate.total_output_tokens ?? 0);
   // Success rate over success+error only: a 'canceled' request (#752 — client
   // hung up) still counts in the totals but is neither a success nor a
   // failure, so it must not dilute the rate.
@@ -167,8 +242,8 @@ analyticsRouter.get('/summary', (req: Request, res: Response) => {
   res.json({
     totalRequests,
     successRate: Math.round(successRate * 10) / 10,
-    totalInputTokens: aggregate.total_input_tokens ?? 0,
-    totalOutputTokens: aggregate.total_output_tokens ?? 0,
+    totalInputTokens,
+    totalOutputTokens,
     avgLatencyMs: Math.round(latencyRow?.avg_latency_ms ?? 0),
     // Latency spread (raw rows): p50 typical, p95 tail. Null when the raw
     // window is empty.
@@ -190,12 +265,26 @@ analyticsRouter.get('/summary', (req: Request, res: Response) => {
     firstRequestAt: lifetimeFirst ?? aggregate.first_request_at ?? null,
     // Lifetime total since install — useful when the user wants to see "all
     // time" alongside the selected range window. Sourced from settings so it
-    // survives the raw-row prune entirely.
-    lifetimeTotalRequests: Number((db.prepare(`SELECT value FROM settings WHERE key='total_requests'`).get() as { value?: string } | undefined)?.value ?? 0) || 0,
+    // survives the raw-row prune entirely; equals `totalRequests` under
+    // `range=all`.
+    lifetimeTotalRequests: lifetime.requests,
   });
 });
 
-// Stats grouped by model
+// Stats grouped by model.
+//
+// The grouping key is (platform, endpoint, model_id), not (platform, model_id):
+// the same model id served by two different custom relays is two different
+// things — different latency, different failure modes — and merging them into
+// one row labelled "custom" is the #889 collision in its most misleading form,
+// because the merged row's numbers describe neither endpoint.
+//
+// The models join is endpoint-scoped for the same reason. `models` is unique on
+// (platform, model_id, endpoint_scope) since #651, so joining on
+// (platform, model_id) alone matches ONE row per relay that registered the
+// model and multiplies every request row by that count. Adding endpoint_scope
+// to the ON clause picks the row belonging to the endpoint that actually served
+// the request — the only one whose display name and pricing apply.
 analyticsRouter.get('/by-model', (req: Request, res: Response) => {
   const range = (req.query.range as string) ?? '7d';
   const since = getSinceTimestamp(range);
@@ -204,6 +293,7 @@ analyticsRouter.get('/by-model', (req: Request, res: Response) => {
   const rows = db.prepare(`
     SELECT
       r.platform,
+      ${ENDPOINT_ID_SQL} as base_url,
       r.model_id,
       m.display_name,
       COUNT(*) as requests,
@@ -218,14 +308,21 @@ analyticsRouter.get('/by-model', (req: Request, res: Response) => {
         r.output_tokens * COALESCE(m.paid_output_per_m, ?) / 1000000.0
       ELSE 0 END) as est_cost
     FROM requests r
-    LEFT JOIN models m ON m.platform = r.platform AND m.model_id = r.model_id
+    LEFT JOIN api_keys k ON k.id = r.key_id
+    LEFT JOIN models m
+      ON m.platform = r.platform AND m.model_id = r.model_id
+     AND m.endpoint_scope = ${ENDPOINT_ID_SQL}
     WHERE r.created_at >= ?
-    GROUP BY r.platform, r.model_id
+    GROUP BY r.platform, ${ENDPOINT_ID_SQL}, r.model_id
     ORDER BY requests DESC
   `).all(FALLBACK_INPUT_PER_M, FALLBACK_OUTPUT_PER_M, since) as any[];
 
   res.json(rows.map(r => ({
     platform: r.platform,
+    // Same row identity as /by-platform, so a model row and a provider row for
+    // one endpoint carry the same id and the same operator-readable name.
+    providerId: providerIdFor(r.platform, r.base_url || null),
+    endpoint: providerDisplayName(r.platform, r.base_url || null),
     modelId: r.model_id,
     displayName: r.display_name ?? r.model_id,
     requests: r.requests,
@@ -240,7 +337,16 @@ analyticsRouter.get('/by-model', (req: Request, res: Response) => {
   })));
 });
 
-// Stats grouped by platform
+// Stats grouped by platform.
+//
+// Custom endpoints all share the platform id 'custom' (services/custom-
+// endpoint.ts), so grouping by `platform` alone would collapse every custom
+// relay into one row and the operator could not tell which endpoint did what
+// (#889). We therefore also group by the serving key's base_url — the canonical
+// endpoint identity (custom-endpoint.ts pools credentials by base_url, and the
+// router treats every key sharing a base_url as one endpoint). Non-custom keys
+// carry no base_url, so COALESCE(base_url,'') keeps each of them in a single
+// per-platform group exactly as before.
 analyticsRouter.get('/by-platform', (req: Request, res: Response) => {
   const range = (req.query.range as string) ?? '7d';
   const since = getSinceTimestamp(range);
@@ -248,31 +354,37 @@ analyticsRouter.get('/by-platform', (req: Request, res: Response) => {
 
   const rows = db.prepare(`
     SELECT
-      platform,
+      r.platform,
+      ${ENDPOINT_ID_SQL} as base_url,
       COUNT(*) as requests,
-      COUNT(latency_ms) as latency_count,
-      SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) * 100.0 / NULLIF(SUM(CASE WHEN status <> 'canceled' THEN 1 ELSE 0 END), 0) as success_rate,
-      AVG(latency_ms) as avg_latency_ms,
-      AVG(ttfb_ms) as avg_ttfb_ms,
-      SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) as error_count,
-      AVG(CASE WHEN output_tokens > 0 AND latency_ms > 0
-        THEN output_tokens / (latency_ms / 1000.0) ELSE NULL END) as avg_tokens_per_second,
-      SUM(input_tokens) as total_input_tokens,
-      SUM(output_tokens) as total_output_tokens
-    FROM requests
-    WHERE created_at >= ?
-    GROUP BY platform
+      COUNT(r.latency_ms) as latency_count,
+      SUM(CASE WHEN r.status = 'success' THEN 1 ELSE 0 END) * 100.0 / NULLIF(SUM(CASE WHEN r.status <> 'canceled' THEN 1 ELSE 0 END), 0) as success_rate,
+      AVG(r.latency_ms) as avg_latency_ms,
+      AVG(r.ttfb_ms) as avg_ttfb_ms,
+      SUM(CASE WHEN r.status = 'error' THEN 1 ELSE 0 END) as error_count,
+      AVG(CASE WHEN r.output_tokens > 0 AND r.latency_ms > 0
+        THEN r.output_tokens / (r.latency_ms / 1000.0) ELSE NULL END) as avg_tokens_per_second,
+      SUM(r.input_tokens) as total_input_tokens,
+      SUM(r.output_tokens) as total_output_tokens
+    FROM requests r
+    LEFT JOIN api_keys k ON k.id = r.key_id
+    WHERE r.created_at >= ?
+    GROUP BY r.platform, ${ENDPOINT_ID_SQL}
     ORDER BY requests DESC
   `).all(since) as any[];
 
   // P95 latency is a per-group percentile; SQLite has no native percentile
-  // aggregate, so we take the nearest-rank value per platform with a small
-  // ORDER BY/OFFSET query. The platform count is tiny (one row per provider),
-  // so the extra round-trips are negligible and keep the SQL readable.
+  // aggregate, so we take the nearest-rank value per group with a small
+  // ORDER BY/OFFSET query. The group count is tiny (one row per provider /
+  // custom endpoint), so the extra round-trips are negligible and keep the SQL
+  // readable. The WHERE must match the grouping exactly — platform AND the
+  // endpoint's base_url — or a custom endpoint's p95 would bleed in latency
+  // from every other custom endpoint.
   const p95Stmt = db.prepare(`
-    SELECT latency_ms FROM requests
-    WHERE created_at >= ? AND platform = ? AND latency_ms IS NOT NULL
-    ORDER BY latency_ms ASC
+    SELECT r.latency_ms FROM requests r
+    LEFT JOIN api_keys k ON k.id = r.key_id
+    WHERE r.created_at >= ? AND r.platform = ? AND ${ENDPOINT_ID_SQL} = ? AND r.latency_ms IS NOT NULL
+    ORDER BY r.latency_ms ASC
     LIMIT 1 OFFSET ?
   `);
 
@@ -281,11 +393,20 @@ analyticsRouter.get('/by-platform', (req: Request, res: Response) => {
     // latency rows (latency_count), so a NULL can neither be counted into the
     // denominator nor selected as the p95 value.
     const latencyCount = r.latency_count ?? 0;
+    const baseUrl: string | null = r.base_url || null;
     const p95Row = latencyCount > 0
-      ? (p95Stmt.get(since, r.platform, Math.floor((latencyCount - 1) * 0.95)) as { latency_ms: number } | undefined)
+      ? (p95Stmt.get(since, r.platform, r.base_url, Math.floor((latencyCount - 1) * 0.95)) as { latency_ms: number } | undefined)
       : undefined;
     return {
       platform: r.platform,
+      // Stable, unique id for this row: the platform slug for catalog providers,
+      // 'custom:<base_url>' for custom endpoints (falls back to 'custom' when
+      // the key is gone). The client uses this as the chart key and the
+      // recent-calls filter value.
+      providerId: providerIdFor(r.platform, baseUrl),
+      // The short identifier the operator actually reads: the endpoint host for
+      // custom rows, the platform slug otherwise.
+      endpoint: providerDisplayName(r.platform, baseUrl),
       requests: r.requests,
       successRate: Math.round((r.success_rate ?? 0) * 10) / 10,
       avgLatencyMs: Math.round(r.avg_latency_ms),
@@ -423,19 +544,24 @@ analyticsRouter.get('/error-distribution', (req: Request, res: Response) => {
   const since = getSinceTimestamp(range);
   const db = getDb();
 
-  // Group errors by category (extract the key part of the error message)
+  // Group errors by category (extract the key part of the error message).
+  // LOWER() first: LIKE is case-sensitive in SQLite, and the error strings we
+  // persist are dominated by capitalized upstream messages ("Invalid API key",
+  // "Too Many Requests", "Timeout"), which all landed in 'Other' before. The
+  // old '%invalid.*key%' pattern was regex syntax pasted into LIKE, where '.'
+  // and '*' are literal characters, so it matched nothing real.
   const rows = db.prepare(`
     SELECT
       platform,
       model_id,
       CASE
-        WHEN error LIKE '%429%' OR error LIKE '%rate limit%' OR error LIKE '%too many%' OR error LIKE '%quota%' THEN 'Rate Limited (429)'
-        WHEN error LIKE '%401%' OR error LIKE '%unauthorized%' OR error LIKE '%invalid.*key%' THEN 'Auth Error (401)'
-        WHEN error LIKE '%403%' OR error LIKE '%forbidden%' THEN 'Forbidden (403)'
-        WHEN error LIKE '%404%' OR error LIKE '%not found%' THEN 'Not Found (404)'
-        WHEN error LIKE '%timeout%' OR error LIKE '%ETIMEDOUT%' OR error LIKE '%ECONNREFUSED%' THEN 'Timeout/Connection'
-        WHEN error LIKE '%500%' OR error LIKE '%internal server%' THEN 'Server Error (500)'
-        WHEN error LIKE '%503%' OR error LIKE '%unavailable%' THEN 'Unavailable (503)'
+        WHEN lower(error) LIKE '%429%' OR lower(error) LIKE '%rate limit%' OR lower(error) LIKE '%too many%' OR lower(error) LIKE '%quota%' THEN 'Rate Limited (429)'
+        WHEN lower(error) LIKE '%401%' OR lower(error) LIKE '%unauthorized%' OR lower(error) LIKE '%invalid api key%' OR lower(error) LIKE '%invalid_api_key%' OR lower(error) LIKE '%incorrect api key%' THEN 'Auth Error (401)'
+        WHEN lower(error) LIKE '%403%' OR lower(error) LIKE '%forbidden%' THEN 'Forbidden (403)'
+        WHEN lower(error) LIKE '%404%' OR lower(error) LIKE '%not found%' THEN 'Not Found (404)'
+        WHEN lower(error) LIKE '%timeout%' OR lower(error) LIKE '%timed out%' OR lower(error) LIKE '%etimedout%' OR lower(error) LIKE '%econnrefused%' THEN 'Timeout/Connection'
+        WHEN lower(error) LIKE '%500%' OR lower(error) LIKE '%internal server%' THEN 'Server Error (500)'
+        WHEN lower(error) LIKE '%503%' OR lower(error) LIKE '%unavailable%' THEN 'Unavailable (503)'
         ELSE 'Other'
       END as error_category,
       COUNT(*) as count
@@ -449,13 +575,13 @@ analyticsRouter.get('/error-distribution', (req: Request, res: Response) => {
   const byCategory = db.prepare(`
     SELECT
       CASE
-        WHEN error LIKE '%429%' OR error LIKE '%rate limit%' OR error LIKE '%too many%' OR error LIKE '%quota%' THEN 'Rate Limited (429)'
-        WHEN error LIKE '%401%' OR error LIKE '%unauthorized%' OR error LIKE '%invalid.*key%' THEN 'Auth Error (401)'
-        WHEN error LIKE '%403%' OR error LIKE '%forbidden%' THEN 'Forbidden (403)'
-        WHEN error LIKE '%404%' OR error LIKE '%not found%' THEN 'Not Found (404)'
-        WHEN error LIKE '%timeout%' OR error LIKE '%ETIMEDOUT%' OR error LIKE '%ECONNREFUSED%' THEN 'Timeout/Connection'
-        WHEN error LIKE '%500%' OR error LIKE '%internal server%' THEN 'Server Error (500)'
-        WHEN error LIKE '%503%' OR error LIKE '%unavailable%' THEN 'Unavailable (503)'
+        WHEN lower(error) LIKE '%429%' OR lower(error) LIKE '%rate limit%' OR lower(error) LIKE '%too many%' OR lower(error) LIKE '%quota%' THEN 'Rate Limited (429)'
+        WHEN lower(error) LIKE '%401%' OR lower(error) LIKE '%unauthorized%' OR lower(error) LIKE '%invalid api key%' OR lower(error) LIKE '%invalid_api_key%' OR lower(error) LIKE '%incorrect api key%' THEN 'Auth Error (401)'
+        WHEN lower(error) LIKE '%403%' OR lower(error) LIKE '%forbidden%' THEN 'Forbidden (403)'
+        WHEN lower(error) LIKE '%404%' OR lower(error) LIKE '%not found%' THEN 'Not Found (404)'
+        WHEN lower(error) LIKE '%timeout%' OR lower(error) LIKE '%timed out%' OR lower(error) LIKE '%etimedout%' OR lower(error) LIKE '%econnrefused%' THEN 'Timeout/Connection'
+        WHEN lower(error) LIKE '%500%' OR lower(error) LIKE '%internal server%' THEN 'Server Error (500)'
+        WHEN lower(error) LIKE '%503%' OR lower(error) LIKE '%unavailable%' THEN 'Unavailable (503)'
         ELSE 'Other'
       END as category,
       COUNT(*) as count
@@ -465,14 +591,29 @@ analyticsRouter.get('/error-distribution', (req: Request, res: Response) => {
     ORDER BY count DESC
   `).all(since) as any[];
 
-  // Errors by platform
-  const byPlatform = db.prepare(`
-    SELECT platform, COUNT(*) as count
-    FROM requests
-    WHERE status = 'error' AND created_at >= ?
-    GROUP BY platform
+  // Errors by provider. Endpoint-scoped like /by-platform: one bar per custom
+  // relay, not one bar pooling every relay's failures under "custom" (#889) —
+  // a bar the operator cannot act on, because it never says which endpoint is
+  // the one failing.
+  const byPlatformRows = db.prepare(`
+    SELECT r.platform, ${ENDPOINT_ID_SQL} as base_url, COUNT(*) as count
+    FROM requests r
+    LEFT JOIN api_keys k ON k.id = r.key_id
+    WHERE r.status = 'error' AND r.created_at >= ?
+    GROUP BY r.platform, ${ENDPOINT_ID_SQL}
     ORDER BY count DESC
   `).all(since) as any[];
+
+  const byPlatform = byPlatformRows.map(r => {
+    const baseUrl: string | null = r.base_url || null;
+    return {
+      // `platform` stays the raw slug: it is what the chart colors by.
+      platform: r.platform,
+      providerId: providerIdFor(r.platform, baseUrl),
+      endpoint: providerDisplayName(r.platform, baseUrl),
+      count: r.count,
+    };
+  });
 
   res.json({
     byCategory,
@@ -487,22 +628,32 @@ analyticsRouter.get('/errors', (req: Request, res: Response) => {
   const since = getSinceTimestamp(range);
   const db = getDb();
 
+  // Joined to the serving key so each error names the endpoint it came from.
+  // Without it every custom relay's failures read as a bare "custom" in the
+  // panel (#889) and the operator has to guess which one broke.
   const rows = db.prepare(`
-    SELECT id, platform, model_id, error, latency_ms, created_at
-    FROM requests
-    WHERE status = 'error' AND created_at >= ?
-    ORDER BY created_at DESC
+    SELECT r.id, r.platform, ${ENDPOINT_ID_SQL} as base_url, r.model_id, r.error,
+           r.latency_ms, r.created_at
+    FROM requests r
+    LEFT JOIN api_keys k ON k.id = r.key_id
+    WHERE r.status = 'error' AND r.created_at >= ?
+    ORDER BY r.created_at DESC
     LIMIT 50
   `).all(since) as any[];
 
-  res.json(rows.map(r => ({
-    id: r.id,
-    platform: r.platform,
-    modelId: r.model_id,
-    error: r.error,
-    latencyMs: r.latency_ms,
-    createdAt: r.created_at,
-  })));
+  res.json(rows.map(r => {
+    const baseUrl: string | null = r.base_url || null;
+    return {
+      id: r.id,
+      platform: r.platform,
+      providerId: providerIdFor(r.platform, baseUrl),
+      endpoint: providerDisplayName(r.platform, baseUrl),
+      modelId: r.model_id,
+      error: r.error,
+      latencyMs: r.latency_ms,
+      createdAt: r.created_at,
+    };
+  }));
 });
 
 // Recent calls — one row per proxied request, newest first, with the caller's
@@ -515,32 +666,76 @@ analyticsRouter.get('/requests', (req: Request, res: Response) => {
   const limit = Math.min(Math.max(parseInt(req.query.limit as string, 10) || 100, 1), 500);
   const offset = Math.max(parseInt(req.query.offset as string, 10) || 0, 0);
 
-  // Optional filters. Both are validated (whitelist / shape) and applied as
-  // bound parameters; absent filters keep the default behavior identical.
-  const status = req.query.status as string | undefined;
+  // First value only, like routes/logs.ts: Express hands back an ARRAY for a
+  // repeated query param, and the provider shape check below dies on
+  // `provider.startsWith(...)` — arrays have no such method — turning a client
+  // bug into a 500 on the dashboard's recent-calls panel.
+  const status = firstParam(req.query.status);
   if (status !== undefined && status !== 'success' && status !== 'error' && status !== 'canceled') {
     res.status(400).json({ error: "invalid status filter (expected 'success', 'error' or 'canceled')" });
     return;
   }
-  // Platform ids are short slugs ('groq', 'pt-custom_1'); anything else is a
-  // client bug, not a filter.
-  const platform = req.query.platform as string | undefined;
-  if (platform !== undefined && !/^[A-Za-z0-9_-]{1,64}$/.test(platform)) {
-    res.status(400).json({ error: 'invalid platform filter' });
-    return;
+  // Provider filter. The `provider` param carries the stable row id returned by
+  // /by-platform: a platform slug ('groq') or 'custom:<base_url>' for a custom
+  // endpoint (#889 — every custom relay shares the 'custom' platform id, so the
+  // endpoint's base_url is what actually selects one). The legacy `platform`
+  // param still works for old clients. Both are bound parameters, never
+  // interpolated, so the only validation needed is shape.
+  const provider = firstParam(req.query.provider);
+  const platform = firstParam(req.query.platform);
+  let providerFilterSql = '';
+  const providerFilterParams: string[] = [];
+  if (provider !== undefined) {
+    if (provider.length > 256 || /[\r\n]/.test(provider)) {
+      res.status(400).json({ error: 'invalid provider filter' });
+      return;
+    }
+    if (provider === 'custom') {
+      // The BARE 'custom' id is the orphan bucket, not "all custom traffic":
+      // /by-platform emits it only for rows whose endpoint is unknown (the key
+      // was deleted, or never carried a base_url). Falling through to the slug
+      // branch below would filter on `platform = 'custom'` and return every
+      // relay's traffic — a list that contradicts the very row the user
+      // clicked, which counted the orphans alone. Match what that row counted.
+      providerFilterSql = ` AND r.platform = 'custom' AND ${ENDPOINT_ID_SQL} = ''`;
+    } else if (provider.startsWith('custom:')) {
+      // Select one custom endpoint by its base_url. Normalized on the way in
+      // for the same reason ENDPOINT_ID_SQL normalizes on the way out.
+      providerFilterSql = ` AND r.platform = 'custom' AND ${ENDPOINT_ID_SQL} = ?`;
+      providerFilterParams.push(normalizeBaseUrl(provider.slice('custom:'.length)));
+    } else if (/^[A-Za-z0-9_-]{1,64}$/.test(provider)) {
+      providerFilterSql = ' AND r.platform = ?';
+      providerFilterParams.push(provider);
+    } else {
+      res.status(400).json({ error: 'invalid provider filter' });
+      return;
+    }
+  } else if (platform !== undefined) {
+    // The legacy param keeps its pre-#889 meaning: `platform=custom` is every
+    // custom relay's traffic. Only the `provider` ids are endpoint-scoped.
+    // Platform ids are short slugs ('groq', 'pt-custom_1'); anything else is a
+    // client bug, not a filter.
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(platform)) {
+      res.status(400).json({ error: 'invalid platform filter' });
+      return;
+    }
+    providerFilterSql = ' AND r.platform = ?';
+    providerFilterParams.push(platform);
   }
   const db = getDb();
 
   const filterSql =
     (status !== undefined ? ' AND r.status = ?' : '') +
-    (platform !== undefined ? ' AND r.platform = ?' : '');
+    providerFilterSql;
   const filterParams = [
     ...(status !== undefined ? [status] : []),
-    ...(platform !== undefined ? [platform] : []),
+    ...providerFilterParams,
   ];
 
   const total = (db.prepare(
-    `SELECT COUNT(*) as c FROM requests r WHERE r.created_at >= ?${filterSql}`
+    `SELECT COUNT(*) as c FROM requests r
+       LEFT JOIN api_keys k ON k.id = r.key_id
+      WHERE r.created_at >= ?${filterSql}`
   ).get(since, ...filterParams) as { c: number }).c;
 
   const rows = db.prepare(`
@@ -615,7 +810,7 @@ analyticsRouter.get('/requests/:id', (req: Request, res: Response) => {
   }
 
   const attempts = db.prepare(`
-    SELECT ordinal, platform, model_id, key_ordinal, outcome, start_offset_ms, duration_ms, error_summary
+    SELECT ordinal, platform, model_id, key_ordinal, key_label, outcome, start_offset_ms, duration_ms, error_summary
     FROM request_attempts
     WHERE request_id = ?
     ORDER BY ordinal ASC
@@ -645,6 +840,7 @@ analyticsRouter.get('/requests/:id', (req: Request, res: Response) => {
       platform: a.platform,
       modelId: a.model_id,
       keyOrdinal: a.key_ordinal,
+      keyLabel: a.key_label ?? null,
       outcome: a.outcome,
       startOffsetMs: a.start_offset_ms,
       durationMs: a.duration_ms,

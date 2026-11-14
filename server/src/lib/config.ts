@@ -48,6 +48,16 @@ export interface Config {
   nodeEnv: string;
   serveStaticAssets: boolean;
   /**
+   * Express `trust proxy` setting, parsed from TRUST_PROXY (#1024).
+   * - false:        do not trust forwarded headers (default; direct callers
+   *                 cannot spoof X-Forwarded-For).
+   * - true:         trust all proxies (with a security warning).
+   * - number:       trust that many hops counted from the socket peer
+   *                 (Express's `trust proxy: 1` idiom for one proxy in front).
+   * - string[]:     trust only these proxy addresses/CIDRs.
+   */
+  trustProxy: boolean | number | string[];
+  /**
    * Tri-state override for the CSP `upgrade-insecure-requests` directive (#682).
    * - undefined: auto — emit the directive only when the request arrived over
    *   TLS (or behind an HTTPS reverse proxy that forwarded X-Forwarded-Proto).
@@ -55,6 +65,14 @@ export interface Config {
    * - false:     never emit (let HTTP LAN installs render the dashboard).
    */
   cspUpgradeInsecureRequests: boolean | undefined;
+  /**
+   * Extra Host-header names accepted by the DNS-rebinding guard (#1637),
+   * parsed from ALLOWED_HOSTS (comma-separated). Empty (the default) leaves
+   * the guard off. Once set, loopback (localhost / 127.0.0.1 / ::1 /
+   * *.localhost) is always accepted on top of these names. A single `*` also
+   * leaves the guard off.
+   */
+  allowedHosts: string[];
 }
 
 export function loadConfig(): Config {
@@ -74,11 +92,45 @@ export function loadConfig(): Config {
     requestBodyLimitBytes: parseRequestBodyLimitBytes(),
     nodeEnv: process.env.NODE_ENV ?? 'development',
     serveStaticAssets: true,
+    trustProxy: parseTrustProxy(),
     // CSP_UPGRADE_INSECURE_REQUESTS: true|false forces the directive on/off;
     // unset (the default) leaves it on auto — emit only when the request is
     // already TLS or forwarded as https, so HTTP LAN installs still render.
     cspUpgradeInsecureRequests: parseCspUpgradeInsecureRequests(),
+    allowedHosts: parseAllowedHosts(),
   };
+}
+
+// Parse ALLOWED_HOSTS (#1637). unset/empty → [] (guard off).
+// Otherwise a comma-separated list of exact hostnames (case-insensitive) that
+// the Host header may name, on top of the loopback default. A single '*'
+// disables the guard entirely — the middleware reads that sentinel.
+function parseAllowedHosts(): string[] {
+  const raw = process.env.ALLOWED_HOSTS;
+  if (raw === undefined || raw.trim() === '') return [];
+  return raw
+    .split(',')
+    .map(s => s.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+// Parse TRUST_PROXY (#1024). unset/empty/false → false (do not trust forwarded
+// headers); true → trust all proxies; a non-negative integer → that many hops
+// from the socket peer (so `TRUST_PROXY=1` means "one proxy in front", the
+// Express idiom, not "trust everything"); otherwise a comma-separated list of
+// proxy addresses/CIDRs → trust only those hops.
+function parseTrustProxy(): boolean | number | string[] {
+  const raw = process.env.TRUST_PROXY;
+  if (raw === undefined || raw.trim() === '') return false;
+  const lower = raw.trim().toLowerCase();
+  if (lower === 'true' || lower === 'yes') return true;
+  if (lower === 'false' || lower === 'no') return false;
+  if (/^\d+$/.test(lower)) {
+    const hops = Number(lower);
+    return hops > 0 ? hops : false;
+  }
+  const addrs = raw.split(',').map(s => s.trim()).filter(Boolean);
+  return addrs.length > 0 ? addrs : false;
 }
 
 function parseCspUpgradeInsecureRequests(): boolean | undefined {

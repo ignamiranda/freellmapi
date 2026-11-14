@@ -1,26 +1,62 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { EventEmitter } from 'events';
+import http from 'http';
 import https from 'https';
 import {
   applyProxyUrl,
+  applyProxyMode,
   applyProxyEnabled,
   applyProxyBypass,
   getProxyUrl,
+  getProxyMode,
   isProxyEnabled,
   getProxyBypassPlatforms,
   getNoProxyRules,
   isProxyActive,
   isSocksProxyUrl,
+  socksHostnameLookup,
   PROXY_SCHEMES,
+  PROXY_MODES,
   proxyFetch,
   describeAbort,
   withKeyProxy,
+  probeProxyUrl,
+  DEFAULT_PROXY_PROBE_TARGET,
+  parseScutilProxy,
+  parseRegProxy,
+  normalizeProxyUrl,
 } from '../../lib/proxy.js';
+
+// #838 reads the OS-wide proxy (scutil/reg/gsettings) as a last-resort
+// fallback when neither the env nor the DB configures one. A developer
+// machine can genuinely have that set (macOS System Settings → Proxies),
+// which fails every "no proxy configured" case below for the same reason
+// clearProxyEnv() exists — the ambient system, not the code under test.
+// '' parses as "no proxy" in every platform branch, so the suite sees a
+// clean machine regardless of the host's system settings.
+vi.mock('node:child_process', async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  execFileSync: () => '',
+}));
 
 // Every env var the proxy config reads, in both the upper- and lower-case
 // spellings the convention allows. Cleared around each test so a developer
 // machine that genuinely sits behind a corporate proxy doesn't fail the suite.
-const PROXY_ENV_VARS = ['PROXY_URL', 'ALL_PROXY', 'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY'];
+// FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS is not a proxy knob, but the local/LAN
+// cases below call proxyFetch with platform 'custom', which re-runs the SSRF
+// guard — an operator machine that exports it would fail them for the wrong
+// reason.
+const PROXY_ENV_VARS = [
+  'PROXY_URL',
+  'PROXY_MODE',
+  'ALL_PROXY',
+  'HTTPS_PROXY',
+  'HTTP_PROXY',
+  'NO_PROXY',
+  'PROXY_REQUIRED_PLATFORMS',
+  'FREEAPI_PROXY_LOCAL_DESTINATIONS',
+  'FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS',
+];
 
 function clearProxyEnv(): void {
   for (const name of PROXY_ENV_VARS) {
@@ -36,6 +72,7 @@ beforeEach(() => {
   applyProxyEnabled(true);
   applyProxyBypass('');
   applyProxyUrl(''); // clears the URL and the dispatcher cache
+  applyProxyMode('forward');
 });
 
 afterEach(() => {
@@ -55,6 +92,25 @@ describe('proxy config accessors', () => {
   it('falls back to the DB value when no env var is set', () => {
     applyProxyUrl('http://db-proxy:3128');
     expect(getProxyUrl()).toBe('http://db-proxy:3128');
+  });
+
+  it('defaults to forward and accepts an explicit fetch-relay mode', () => {
+    expect(PROXY_MODES).toEqual(['forward', 'fetch-relay']);
+    expect(getProxyMode()).toBe('forward');
+    applyProxyUrl('https://relay.example.test/secret');
+    applyProxyMode('fetch-relay');
+    expect(getProxyMode()).toBe('fetch-relay');
+  });
+
+  it('keeps a legacy PROXY_URL in forward mode unless PROXY_MODE is explicit', () => {
+    process.env.PROXY_URL = 'http://legacy-proxy:8080';
+    applyProxyUrl('https://saved-relay.example.test');
+    applyProxyMode('fetch-relay');
+    expect(getProxyMode()).toBe('forward');
+
+    process.env.PROXY_MODE = 'fetch-relay';
+    applyProxyMode('forward');
+    expect(getProxyMode()).toBe('fetch-relay');
   });
 
   it('parses the comma-separated bypass list', () => {
@@ -114,22 +170,31 @@ describe('SOCKS scheme detection (#630)', () => {
 // with a SocksProxyAgent. Stubbing https.request lets us assert *which* agent
 // the dispatcher picked (and that socks5h parsed into a real SOCKS5 agent)
 // without opening a socket.
+const fakeRequest = ((_opts: any, cb: any) => {
+  const req = new EventEmitter() as any;
+  req.write = () => {};
+  req.destroy = () => {};
+  req.end = () => {
+    const res = new EventEmitter() as any;
+    res.statusCode = 200;
+    res.statusMessage = 'OK';
+    res.headers = {};
+    res.destroy = () => {};
+    cb(res);
+    setImmediate(() => res.emit('end'));
+  };
+  return req;
+}) as any;
+
 function stubHttpsRequest() {
-  return vi.spyOn(https, 'request').mockImplementation(((_opts: any, cb: any) => {
-    const req = new EventEmitter() as any;
-    req.write = () => {};
-    req.destroy = () => {};
-    req.end = () => {
-      const res = new EventEmitter() as any;
-      res.statusCode = 200;
-      res.statusMessage = 'OK';
-      res.headers = {};
-      res.destroy = () => {};
-      cb(res);
-      setImmediate(() => res.emit('end'));
-    };
-    return req;
-  }) as any);
+  return vi.spyOn(https, 'request').mockImplementation(fakeRequest);
+}
+
+// A plain `http://` destination rides http.request, not https.request — the
+// local-endpoint cases (#951) are all http, so both transports need stubbing
+// before a test can claim nothing reached the wire.
+function stubHttpRequest() {
+  return vi.spyOn(http, 'request').mockImplementation(fakeRequest);
 }
 
 describe('proxyFetch dispatcher selection for SOCKS schemes (#630)', () => {
@@ -212,6 +277,45 @@ describe('SOCKS socket timeout guard (#666)', () => {
       const reqSpy = stubHttpsRequest();
       await proxyFetch('https://api.example.com/v1', { method: 'POST' }, 'groq', 'chat', bad);
       expect(socketTimeoutOf(reqSpy)).toBe(120_000);
+      vi.restoreAllMocks();
+    }
+  });
+});
+
+// socks-proxy-agent resolves the DESTINATION locally for the plain `socks5://`
+// and `socks4://` schemes and hands the proxy a bare IP. Rule-based proxy
+// clients (Clash and friends) route on the DOMAIN, so a pre-resolved IP loses
+// every routing rule the user wrote. socksFetch passes a `lookup` that echoes
+// the hostname, which is what makes the SOCKS path behave like socks5h
+// regardless of the scheme the user configured.
+describe('SOCKS destination hostname reaches the proxy unresolved', () => {
+  const lookupOf = (spy: ReturnType<typeof stubHttpsRequest>): any =>
+    (spy.mock.calls[0][0] as any).lookup;
+
+  it('returns the hostname it was handed, unchanged', () => {
+    const seen: unknown[] = [];
+    socksHostnameLookup('api.example.com', {}, (...args) => seen.push(args));
+    expect(seen).toEqual([[null, 'api.example.com', 4]]);
+  });
+
+  it('never performs a real DNS resolution', () => {
+    // A hostname that cannot resolve anywhere still comes straight back out,
+    // synchronously — proof the override short-circuits dns.lookup entirely.
+    let address: string | undefined;
+    socksHostnameLookup('this-host-does-not-exist.invalid', {}, (_e, addr) => { address = addr; });
+    expect(address).toBe('this-host-does-not-exist.invalid');
+  });
+
+  it('installs the override on every SOCKS scheme, including socks5', async () => {
+    for (const url of ['socks5://127.0.0.1:1080', 'socks5h://127.0.0.1:1080', 'socks4://127.0.0.1:1080']) {
+      applyProxyUrl(url);
+      const reqSpy = stubHttpsRequest();
+
+      await proxyFetch('https://api.example.com/v1', { method: 'POST' }, 'groq');
+
+      let resolved: string | undefined;
+      lookupOf(reqSpy)('api.example.com', {}, (_e: unknown, addr: string) => { resolved = addr; });
+      expect(resolved).toBe('api.example.com');
       vi.restoreAllMocks();
     }
   });
@@ -309,6 +413,15 @@ describe('proxy source logging (#353)', () => {
     await proxyFetch('https://api.example.com/v1', undefined, 'groq');
     const logged = err.mock.calls.flat().join(' ');
     expect(logged).not.toContain('hunter2');
+  });
+
+  it('never logs a Fetch Relay secret path or query string', () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    applyProxyUrl('https://relay.example.test/super-secret-path?token=also-secret');
+    const logged = log.mock.calls.flat().join(' ');
+    expect(logged).toContain('https://relay.example.test/[redacted]');
+    expect(logged).not.toContain('super-secret-path');
+    expect(logged).not.toContain('also-secret');
   });
 });
 
@@ -422,6 +535,204 @@ describe('proxyFetch routing', () => {
     await proxyFetch('https://api.example.com/v1', undefined, 'google');
     const [, init] = spy.mock.calls[0];
     expect((init as any)?.dispatcher).toBeUndefined();
+  });
+});
+
+
+describe('opt-in required proxy transport (fail closed)', () => {
+  const googleUrl = 'https://generativelanguage.googleapis.com/v1beta/models';
+
+  it('rejects Google without any proxy instead of fetching directly', async () => {
+    process.env.PROXY_REQUIRED_PLATFORMS = 'google';
+    const direct = vi.spyOn(global, 'fetch').mockResolvedValue(okResponse());
+
+    await expect(proxyFetch(googleUrl, undefined, 'google'))
+      .rejects.toMatchObject({ code: 'PROXY_REQUIRED_UNAVAILABLE' });
+    expect(direct).not.toHaveBeenCalled();
+  });
+
+  it('rejects a globally disabled proxy without direct Google egress', async () => {
+    process.env.PROXY_REQUIRED_PLATFORMS = 'google';
+    applyProxyUrl('socks5h://127.0.0.1:1080');
+    applyProxyEnabled(false);
+    const direct = vi.spyOn(global, 'fetch').mockResolvedValue(okResponse());
+
+    await expect(proxyFetch(googleUrl, undefined, 'google'))
+      .rejects.toThrow('proxy routing disabled or bypassed');
+    expect(direct).not.toHaveBeenCalled();
+  });
+
+  it('rejects a Google platform bypass and NO_PROXY without direct egress', async () => {
+    process.env.PROXY_REQUIRED_PLATFORMS = 'GOOGLE';
+    applyProxyUrl('socks5h://127.0.0.1:1080');
+    applyProxyBypass('google');
+    const direct = vi.spyOn(global, 'fetch').mockResolvedValue(okResponse());
+
+    await expect(proxyFetch(googleUrl, undefined, 'google'))
+      .rejects.toMatchObject({ code: 'PROXY_REQUIRED_UNAVAILABLE' });
+    expect(direct).not.toHaveBeenCalled();
+
+    applyProxyBypass('');
+    process.env.NO_PROXY = 'generativelanguage.googleapis.com';
+    applyProxyUrl('socks5h://127.0.0.1:1080');
+    await expect(proxyFetch(googleUrl, undefined, 'google'))
+      .rejects.toMatchObject({ code: 'PROXY_REQUIRED_UNAVAILABLE' });
+    expect(direct).not.toHaveBeenCalled();
+  });
+
+  it('does not silently use direct fetch when the global SOCKS agent fails to construct', async () => {
+    process.env.PROXY_REQUIRED_PLATFORMS = 'google';
+    applyProxyUrl('socks5h://127.0.0.1:not-a-port');
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const direct = vi.spyOn(global, 'fetch').mockResolvedValue(okResponse());
+
+    await expect(proxyFetch(googleUrl, undefined, 'google'))
+      .rejects.toThrow('proxy not configured or proxy agent unavailable');
+    // The negative agent cache must also be fail-closed on the next request.
+    await expect(proxyFetch(googleUrl, undefined, 'google'))
+      .rejects.toMatchObject({ code: 'PROXY_REQUIRED_UNAVAILABLE' });
+    expect(direct).not.toHaveBeenCalled();
+  });
+
+  it('does not switch from a broken per-key proxy to a working global proxy', async () => {
+    process.env.PROXY_REQUIRED_PLATFORMS = 'google';
+    applyProxyUrl('http://127.0.0.1:8080');
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const direct = vi.spyOn(global, 'fetch').mockResolvedValue(okResponse());
+
+    await expect(withKeyProxy('socks5h://127.0.0.1:not-a-port', () =>
+      proxyFetch(googleUrl, undefined, 'google'),
+    )).rejects.toThrow('per-key proxy agent unavailable');
+    // No proxy dispatcher may be supplied to global fetch in this case either.
+    expect(direct).not.toHaveBeenCalled();
+  });
+
+  it('still permits explicitly direct non-Google platforms', async () => {
+    process.env.PROXY_REQUIRED_PLATFORMS = 'google';
+    applyProxyUrl('socks5h://127.0.0.1:1080');
+    applyProxyBypass('mistral');
+    const direct = vi.spyOn(global, 'fetch').mockResolvedValue(okResponse());
+
+    await proxyFetch('https://api.mistral.ai/v1/chat/completions', undefined, 'mistral');
+    expect(direct).toHaveBeenCalledTimes(1);
+    expect((direct.mock.calls[0][1] as any)?.dispatcher).toBeUndefined();
+  });
+
+  it('uses the SOCKS agent for Google when available, without direct fetch', async () => {
+    process.env.PROXY_REQUIRED_PLATFORMS = 'google';
+    applyProxyUrl('socks5h://127.0.0.1:1080');
+    const direct = vi.spyOn(global, 'fetch').mockResolvedValue(okResponse());
+    const proxied = stubHttpsRequest();
+
+    const response = await proxyFetch(googleUrl, { method: 'GET' }, 'google');
+    expect(response.status).toBe(200);
+    expect(proxied).toHaveBeenCalledTimes(1);
+    expect(direct).not.toHaveBeenCalled();
+  });
+});
+
+// #951: a local destination — Ollama/llama.cpp/LM Studio on 127.0.0.1, or on
+// the LAN at 192.168.1.20 — is unreachable through a remote proxy, and because
+// an IP literal must go on the wire as ATYP 0x01 (an IP) regardless of the
+// `socks5h` suffix, it is exactly what makes Tor log "giving Tor only an IP
+// address" and may get the connection refused. Loopback and private/LAN
+// addresses therefore always bypass the proxy, unless the operator opts out
+// with FREEAPI_PROXY_LOCAL_DESTINATIONS.
+describe('local and LAN destinations bypass the proxy (#951)', () => {
+  /** Run one request through the SOCKS-configured proxy and report the route. */
+  const routeOf = async (url: string): Promise<'direct' | 'proxied'> => {
+    const fetchSpy = vi.spyOn(global, 'fetch').mockResolvedValue(okResponse());
+    const httpsSpy = stubHttpsRequest();
+    const httpSpy = stubHttpRequest();
+    await proxyFetch(url, { method: 'POST' }, 'custom');
+    // A SOCKS route never touches fetch(): it goes out through http/https.request
+    // with a SocksProxyAgent attached.
+    if (httpsSpy.mock.calls.length + httpSpy.mock.calls.length > 0) {
+      expect(fetchSpy).not.toHaveBeenCalled();
+      return 'proxied';
+    }
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    // Direct means no dispatcher was injected either.
+    expect((fetchSpy.mock.calls[0]?.[1] as any)?.dispatcher).toBeUndefined();
+    return 'direct';
+  };
+
+  beforeEach(() => {
+    applyProxyUrl('socks5h://127.0.0.1:9050');
+  });
+
+  const directCases: Array<[string, string]> = [
+    ['IPv4 loopback', 'http://127.0.0.1:11434/api/chat'],
+    ['the 127/8 range beyond .0.1', 'http://127.0.0.2:11434/api/chat'],
+    ['"this host" 0.0.0.0', 'http://0.0.0.0:11434/api/chat'],
+    ['bracketed IPv6 loopback', 'http://[::1]:11434/api/chat'],
+    ['the localhost name', 'http://localhost:11434/api/chat'],
+    ['a *.localhost subdomain', 'http://ollama.localhost:11434/api/chat'],
+    ['the trailing-dot FQDN form of localhost', 'http://localhost.:11434/api/chat'],
+    ['an RFC1918 LAN address', 'http://192.168.1.20:11434/api/chat'],
+    ['a 10/8 LAN address', 'http://10.0.0.5:11434/api/chat'],
+    ['a 172.16/12 LAN address', 'http://172.16.4.2:11434/api/chat'],
+    ['an IPv6 ULA address', 'http://[fd12:3456::1]:11434/api/chat'],
+  ];
+
+  for (const [label, url] of directCases) {
+    it(`sends ${label} direct`, async () => {
+      expect(await routeOf(url)).toBe('direct');
+    });
+  }
+
+  it('still routes a public destination through the SOCKS proxy', async () => {
+    const fetchSpy = vi.spyOn(global, 'fetch');
+    const reqSpy = stubHttpsRequest();
+
+    await proxyFetch('https://api.openai.com/v1/models', { method: 'GET' }, 'openai');
+
+    // Public host still goes through the SOCKS agent (port 9050).
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect((reqSpy.mock.calls[0][0] as any).agent?.proxy?.port).toBe(9050);
+  });
+
+  it('applies to the per-key proxy path too', async () => {
+    const fetchSpy = vi.spyOn(global, 'fetch').mockResolvedValue(okResponse());
+    const httpsSpy = stubHttpsRequest();
+    const httpSpy = stubHttpRequest();
+
+    await withKeyProxy('socks5h://127.0.0.1:9051', () =>
+      proxyFetch('http://192.168.1.20:11434/api/chat', { method: 'POST' }, 'custom'));
+
+    expect(httpsSpy).not.toHaveBeenCalled();
+    expect(httpSpy).not.toHaveBeenCalled();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect((fetchSpy.mock.calls[0]?.[1] as any)?.dispatcher).toBeUndefined();
+  });
+
+  // The `ssh -D` case: the tunnel's far end is where 127.0.0.1:11434 is meant
+  // to resolve, so the operator can force local destinations back through it.
+  describe('FREEAPI_PROXY_LOCAL_DESTINATIONS opt-out', () => {
+    it('routes loopback through the proxy when set', async () => {
+      process.env.FREEAPI_PROXY_LOCAL_DESTINATIONS = 'true';
+      applyProxyUrl('socks5h://127.0.0.1:9050');
+      expect(await routeOf('http://127.0.0.1:11434/api/chat')).toBe('proxied');
+    });
+
+    it('routes a LAN address through the proxy when set', async () => {
+      process.env.FREEAPI_PROXY_LOCAL_DESTINATIONS = '1';
+      applyProxyUrl('socks5h://127.0.0.1:9050');
+      expect(await routeOf('http://192.168.1.20:11434/api/chat')).toBe('proxied');
+    });
+
+    it('is ignored when set to a non-truthy value', async () => {
+      process.env.FREEAPI_PROXY_LOCAL_DESTINATIONS = 'false';
+      applyProxyUrl('socks5h://127.0.0.1:9050');
+      expect(await routeOf('http://127.0.0.1:11434/api/chat')).toBe('direct');
+    });
+
+    it('still honours the global off switch', async () => {
+      process.env.FREEAPI_PROXY_LOCAL_DESTINATIONS = 'true';
+      applyProxyUrl('socks5h://127.0.0.1:9050');
+      applyProxyEnabled(false);
+      expect(await routeOf('http://127.0.0.1:11434/api/chat')).toBe('direct');
+    });
   });
 });
 
@@ -695,5 +1006,267 @@ describe('per-key proxy override (#590)', () => {
     const logged = errSpy.mock.calls.flat().join(' ');
     expect(logged).toContain('per-key dispatcher');
     expect(logged).not.toContain('hunter2');
+  });
+});
+
+// #863: the dashboard "Test" button for the outbound proxy. probeProxyUrl must
+// report reachability of a DRAFT proxy URL without persisting anything, fall
+// back to the saved URL when the input is empty, and never throw — network
+// failures and unbuildable agents come back as structured { ok: false, error }.
+describe('probeProxyUrl (#863)', () => {
+  it('runs direct and reports ok when no proxy URL is configured', async () => {
+    const fetchSpy = vi.spyOn(global, 'fetch').mockResolvedValue(okResponse());
+
+    const result = await probeProxyUrl(undefined);
+
+    expect(result.ok).toBe(true);
+    expect(result.status).toBe(200);
+    expect(typeof result.latencyMs).toBe('number');
+    expect((fetchSpy.mock.calls[0]?.[1] as any)?.dispatcher).toBeUndefined();
+  });
+
+  it('reports a structured failure instead of throwing when direct fetch fails', async () => {
+    vi.spyOn(global, 'fetch').mockRejectedValue(new Error('ECONNREFUSED'));
+
+    const result = await probeProxyUrl(undefined);
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain('ECONNREFUSED');
+  });
+
+  it('prefers the draft URL over the saved value, without persisting it', async () => {
+    applyProxyUrl('http://saved-proxy:8080');
+    const fetchSpy = vi.spyOn(global, 'fetch').mockResolvedValue(okResponse());
+
+    // Draft value wins: an HTTP(S) proxy URL builds an undici dispatcher, so
+    // the fetch call must carry that dispatcher rather than going direct.
+    const result = await probeProxyUrl('http://draft-proxy:8080');
+
+    expect(result.ok).toBe(true);
+    const dispatcher = (fetchSpy.mock.calls[0]?.[1] as any)?.dispatcher;
+    expect(dispatcher).toBeDefined();
+    // The saved value must be untouched.
+    expect(getProxyUrl()).toBe('http://saved-proxy:8080');
+  });
+
+  it('falls back to the saved proxy URL when the draft is empty', async () => {
+    applyProxyUrl('http://saved-proxy:8080');
+    const fetchSpy = vi.spyOn(global, 'fetch').mockResolvedValue(okResponse());
+
+    const result = await probeProxyUrl('');
+
+    expect(result.ok).toBe(true);
+    expect((fetchSpy.mock.calls[0]?.[1] as any)?.dispatcher).toBeDefined();
+  });
+
+  it('routes SOCKS draft URLs through socksFetch, not undici', async () => {
+    const fetchSpy = vi.spyOn(global, 'fetch');
+    const reqSpy = stubHttpsRequest();
+
+    const result = await probeProxyUrl('socks5://127.0.0.1:1080');
+
+    expect(result.ok).toBe(true);
+    expect(result.status).toBe(200);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    const agent = (reqSpy.mock.calls[0]?.[0] as any)?.agent;
+    expect(agent?.proxy?.type).toBe(5);
+  });
+
+  it('returns a structured failure when the proxy agent cannot be built', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    // ftp:// is not an accepted proxy scheme — the agent constructor throws.
+    const result = await probeProxyUrl('ftp://127.0.0.1:21');
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain('Failed to build a proxy agent');
+    errSpy.mockRestore();
+  });
+
+  it('treats any HTTP response as a working proxy route, even a 4xx', async () => {
+    vi.spyOn(global, 'fetch').mockResolvedValue({ ok: false, status: 401 } as Response);
+
+    const result = await probeProxyUrl(undefined);
+
+    // 401 without a key still proves the proxy connected; only a
+    // network-level failure counts as a proxy failure.
+    expect(result.ok).toBe(true);
+    expect(result.status).toBe(401);
+  });
+
+  // The probe used to be hardcoded to api.openai.com, which made the button
+  // lie in both directions: an install that never calls OpenAI pinged it on
+  // every Test, and a network that blocks that host reported a working proxy
+  // as broken. The caller now names the endpoint.
+  it('calls the target the caller supplies', async () => {
+    const fetchSpy = vi.spyOn(global, 'fetch').mockResolvedValue(okResponse());
+
+    const result = await probeProxyUrl(undefined, { targetUrl: 'https://api.groq.com/openai/v1/models' });
+
+    expect(String(fetchSpy.mock.calls[0]?.[0])).toBe('https://api.groq.com/openai/v1/models');
+    expect(result.target).toBe('https://api.groq.com/openai/v1/models');
+  });
+
+  it('falls back to a neutral reachability endpoint, never an AI vendor', async () => {
+    const fetchSpy = vi.spyOn(global, 'fetch').mockResolvedValue(okResponse());
+
+    const result = await probeProxyUrl(undefined);
+
+    expect(String(fetchSpy.mock.calls[0]?.[0])).toBe(DEFAULT_PROXY_PROBE_TARGET);
+    expect(DEFAULT_PROXY_PROBE_TARGET).not.toContain('openai.com');
+    expect(result.target).toBe(DEFAULT_PROXY_PROBE_TARGET);
+  });
+
+  it('blank and whitespace targets fall back rather than requesting an empty url', async () => {
+    const fetchSpy = vi.spyOn(global, 'fetch').mockResolvedValue(okResponse());
+
+    await probeProxyUrl(undefined, { targetUrl: '   ' });
+
+    expect(String(fetchSpy.mock.calls[0]?.[0])).toBe(DEFAULT_PROXY_PROBE_TARGET);
+  });
+
+  it('reports the target it used on a failure too, so the result is readable', async () => {
+    vi.spyOn(global, 'fetch').mockRejectedValue(new Error('ECONNREFUSED'));
+
+    const result = await probeProxyUrl(undefined, { targetUrl: 'https://api.groq.com/openai/v1/models' });
+
+    expect(result.ok).toBe(false);
+    expect(result.target).toBe('https://api.groq.com/openai/v1/models');
+  });
+
+  it('still honours a custom timeout through the options object', async () => {
+    vi.spyOn(global, 'fetch').mockResolvedValue(okResponse());
+
+    const result = await probeProxyUrl(undefined, { timeoutMs: 250 });
+
+    expect(result.ok).toBe(true);
+  });
+});
+
+describe('system proxy detection parsers (#353)', () => {
+  it('parses macOS scutil HTTP proxy output', () => {
+    const out = [
+      '<dictionary> {',
+      '  HTTPEnable : 1',
+      '  HTTPPort : 7890',
+      '  HTTPProxy : 127.0.0.1',
+      '  SOCKSEnable : 0',
+      '  SOCKSProxy : 127.0.0.1',
+      '  SOCKSPort : 1080',
+      '}',
+    ].join('\n');
+    expect(parseScutilProxy(out)).toEqual({ url: '127.0.0.1:7890', source: 'system(macOS)' });
+  });
+
+  it('falls back to macOS SOCKS when HTTP is disabled', () => {
+    const out = [
+      '<dictionary> {',
+      '  HTTPEnable : 0',
+      '  HTTPProxy : 127.0.0.1',
+      '  SOCKSEnable : 1',
+      '  SOCKSProxy : 127.0.0.1',
+      '  SOCKSPort : 1080',
+      '}',
+    ].join('\n');
+    expect(parseScutilProxy(out)).toEqual({ url: 'socks5://127.0.0.1:1080', source: 'system(macOS)' });
+  });
+
+  it('returns none when macOS proxy is disabled', () => {
+    const out = ['<dictionary> {', '  HTTPEnable : 0', '  SOCKSEnable : 0', '}'].join('\n');
+    expect(parseScutilProxy(out)).toEqual({ url: '', source: 'none' });
+  });
+
+  it('parses Windows registry ProxyEnable + bare ProxyServer', () => {
+    const enable = 'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\n    ProxyEnable    REG_DWORD    0x1\n';
+    const server = 'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\n    ProxyServer    REG_SZ    127.0.0.1:7890\n';
+    expect(parseRegProxy(enable, server)).toEqual({ url: '127.0.0.1:7890', source: 'system(Windows)' });
+  });
+
+  it('parses Windows registry per-scheme ProxyServer (http=…;https=…)', () => {
+    const enable = 'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\n    ProxyEnable    REG_DWORD    0x1\n';
+    const server = 'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\n    ProxyServer    REG_SZ    http=proxy.corp:8080;https=proxy.corp:8443\n';
+    expect(parseRegProxy(enable, server)).toEqual({ url: 'proxy.corp:8080', source: 'system(Windows)' });
+  });
+
+  it('returns none when Windows proxy is disabled', () => {
+    const enable = 'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\n    ProxyEnable    REG_DWORD    0x0\n';
+    const server = 'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\n    ProxyServer    REG_SZ    127.0.0.1:7890\n';
+    expect(parseRegProxy(enable, server)).toEqual({ url: '', source: 'none' });
+  });
+});
+
+describe('scheme-less proxy values (#1373)', () => {
+  const REG_ENABLED = 'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\n    ProxyEnable    REG_DWORD    0x1\n';
+  const regServer = (value: string) =>
+    `HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\n    ProxyServer    REG_SZ    ${value}\n`;
+
+  it('gives a bare host:port an http:// scheme', () => {
+    expect(normalizeProxyUrl('127.0.0.1:7890')).toBe('http://127.0.0.1:7890');
+    expect(normalizeProxyUrl(' proxy.corp:8080 ')).toBe('http://proxy.corp:8080');
+  });
+
+  it('leaves a value that already has a scheme alone', () => {
+    expect(normalizeProxyUrl('http://proxy:8080')).toBe('http://proxy:8080');
+    expect(normalizeProxyUrl('socks5h://127.0.0.1:1080')).toBe('socks5h://127.0.0.1:1080');
+    expect(normalizeProxyUrl('')).toBe('');
+  });
+
+  it('uses a scheme-less HTTPS_PROXY instead of dropping it as invalid', () => {
+    process.env.HTTPS_PROXY = '127.0.0.1:7890';
+    applyProxyUrl('');
+    expect(getProxyUrl()).toBe('http://127.0.0.1:7890');
+    expect(isProxyActive()).toBe(true);
+  });
+
+  it('routes through the dispatcher for a scheme-less dashboard value', async () => {
+    applyProxyUrl('proxy:8080');
+    const spy = vi.spyOn(global, 'fetch').mockResolvedValue(okResponse());
+    await proxyFetch('https://api.example.com/v1', { method: 'POST' }, 'groq');
+    const [, init] = spy.mock.calls[0];
+    expect((init as any)?.dispatcher).toBeDefined();
+  });
+
+  it('falls back to the https= entry of a per-scheme Windows ProxyServer', () => {
+    expect(parseRegProxy(REG_ENABLED, regServer('https=proxy.corp:8443;ftp=proxy.corp:21')))
+      .toEqual({ url: 'proxy.corp:8443', source: 'system(Windows)' });
+  });
+
+  it('reads a socks-only Windows ProxyServer as SOCKS, not HTTP', () => {
+    expect(parseRegProxy(REG_ENABLED, regServer('socks=127.0.0.1:1080')))
+      .toEqual({ url: 'socks5://127.0.0.1:1080', source: 'system(Windows)' });
+  });
+});
+
+describe('fetch failed carries its cause (#1373)', () => {
+  const fetchFailed = (cause: unknown) => Object.assign(new TypeError('fetch failed'), { cause });
+
+  it('names a DNS failure and the host', async () => {
+    vi.spyOn(global, 'fetch').mockRejectedValue(fetchFailed(Object.assign(new Error('getaddrinfo ENOTFOUND router.huggingface.co'), { code: 'ENOTFOUND' })));
+    await expect(proxyFetch('https://router.huggingface.co/v1/chat/completions', undefined, 'huggingface'))
+      .rejects.toThrow('fetch failed (ENOTFOUND router.huggingface.co)');
+  });
+
+  it('names a certificate error', async () => {
+    vi.spyOn(global, 'fetch').mockRejectedValue(fetchFailed(Object.assign(new Error('self signed certificate in certificate chain'), { code: 'SELF_SIGNED_CERT_IN_CHAIN' })));
+    await expect(proxyFetch('https://api.groq.com/openai/v1/chat/completions', undefined, 'groq'))
+      .rejects.toThrow('fetch failed (SELF_SIGNED_CERT_IN_CHAIN api.groq.com)');
+  });
+
+  it('says when the request went through the proxy', async () => {
+    applyProxyUrl('http://127.0.0.1:7890');
+    vi.spyOn(global, 'fetch').mockRejectedValue(fetchFailed(Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:7890'), { code: 'ECONNREFUSED' })));
+    await expect(proxyFetch('https://api.groq.com/v1', undefined, 'groq'))
+      .rejects.toThrow('fetch failed (ECONNREFUSED api.groq.com via proxy)');
+  });
+
+  it('finds a code nested deeper in the cause chain', async () => {
+    const inner = Object.assign(new Error('connect ETIMEDOUT'), { code: 'ETIMEDOUT' });
+    vi.spyOn(global, 'fetch').mockRejectedValue(fetchFailed(new Error('wrapper', { cause: inner })));
+    await expect(proxyFetch('https://api.example.com/v1')).rejects.toThrow('fetch failed (ETIMEDOUT api.example.com)');
+  });
+
+  it('keeps a bare fetch failed when there is no cause code', async () => {
+    vi.spyOn(global, 'fetch').mockRejectedValue(fetchFailed(new Error('something odd')));
+    await expect(proxyFetch('https://api.example.com/v1')).rejects.toThrow(/^fetch failed$/);
   });
 });

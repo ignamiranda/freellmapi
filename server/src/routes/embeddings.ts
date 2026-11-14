@@ -85,7 +85,7 @@ function decryptExistingKey(row: { encrypted_key: string; iv: string; auth_tag: 
 embeddingsRouter.post('/custom', async (req: Request, res: Response) => {
   const parsed = customEmbeddingSchema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: { message: parsed.error.errors.map(e => e.message).join(', ') } });
+    res.status(400).json({ error: { message: parsed.error.issues.map(e => e.message).join(', ') } });
     return;
   }
 
@@ -147,7 +147,10 @@ embeddingsRouter.post('/custom', async (req: Request, res: Response) => {
     result = upsert();
   } catch (err: any) {
     if (err instanceof EmbeddingsError) {
-      res.status(err.status).json({ error: { message: err.message } });
+      // `upstream_error`, never `authentication_error`: this status is relayed
+      // from the operator's own endpoint, and a client that reads a bare 401 as
+      // "session expired" would sign the operator out for testing a bad key.
+      res.status(err.status).json({ error: { message: err.message, type: 'upstream_error' } });
       return;
     }
     throw err;

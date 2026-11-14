@@ -1,5 +1,9 @@
 // ---- Platform & Model Types ----
 
+/** How the global outbound proxy URL is interpreted. Per-key proxies always
+ * use the traditional forward-proxy transport. */
+export type ProxyMode = 'forward' | 'fetch-relay';
+
 /** A model declared beside a custom endpoint in an import file (#382). A
  *  capability flag is present only when the paste declared it via a trailing
  *  -TOOLS / -VISION suffix. */
@@ -60,17 +64,121 @@ export type Platform =
   | 'google'
   | 'groq'
   | 'cerebras'
+  // Sail Research — native Responses API provider. $5 in free credits refreshes
+  // monthly when a payment method is attached; usage beyond the grant is
+  // pay-as-you-go. Background polling is required for its flex-only models.
+  | 'sail'
+  // Responses-only gateway; a shared monthly free allowance, not per model.
+  | 'aclide'
+  // OpenAI-compatible chat and embeddings; one shared $1 monthly allowance.
+  | 'speka'
+  // Named free chat/image routes share one renewable daily account allowance.
+  | 'kenari'
+  | 'kiosapi'
+  // Decision-only JEV adapter; promotional availability is catalog-managed.
+  | 'beatapi'
+  // Free-category chat and decisions share one weighted daily allowance.
+  | 'apinex'
+  // OpenAI-compatible gateway; free models share a 30-calls/5-hour account
+  // allowance on top of a site-wide pool (issue #1460).
+  | 'onomeo'
+  // OpenAI-compatible gateway; the free tier is one account-wide monthly
+  // token allowance (30M, resets monthly; issue #1649).
+  | 'iteracompute'
+  // Ongoing free research API for chat and speech recognition; catalog only.
+  | 'typhoon'
+  // Permanent free chat aliases, shared fair-use quota; signed catalog only.
+  | 'plugsky'
+  // Catalog-only free chat gateways; shared monthly/daily account allowances.
+  | 'inferbase'
+  | 'simplellm'
+  // Selected zero-priced routes have daily/rolling quotas without a top-up;
+  // signed catalog only. The public roster also includes paid/promotional IDs.
+  | 'llmtr'
+  // Catalog-managed free routes: monthly request quota / ongoing $0 models.
+  | 'gizmo'
+  | 'blockrun'
+  // Hosted vision API: $5/workspace in recurring monthly credits, shared
+  // across models. Signed catalog only; no bundled model seeds.
+  | 'moondream'
+  | 'jamai'
+  // One shared renewable monthly credit allowance; signed catalog only.
+  | 'nabh'
+  // Zro by MoonMath.ai: selected chat routes share daily free usage. The
+  // allowance is not monthly cash credit; model rows are hosted-catalog only.
+  | 'zro'
+  // Daily-free video route; signed catalog only.
+  | 'novai'
+  | 'varosity'
+  // Native TTS and transcription; one shared renewable monthly credit grant.
+  | 'rime'
+  // Native speech: shared monthly credits, non-commercial Free output.
+  | 'typecast'
+  | 'cartesia'
+  // OpenAI-compatible gateway; one shared daily free allowance.
+  | 'silvr'
+  // Local personal BYOK TTS; shared monthly characters, watermarked Free audio.
+  | 'freetts'
+  // Research API; chat and embeddings share a daily quota. Requests are logged.
+  | 'freeinference'
+  // Personal BYOK client; shared monthly account allowance, Telegram verification.
+  | 'freemodel'
+  // Hosted gateways; model rows are delivered by the signed catalog only.
+  // ElectronHub renews weekly credits; Experiential renews monthly credits.
+  | 'electronhub'
+  | 'experiential'
+  // Catalog-managed gateways: monthly shared credits vs daily free-model quota.
+  | 'router9'
+  | 'septor'
+  | 'clod'
+  | 'speechify'
+  // Self-hosted TTS: shared 30K tokens/day and 1K API requests/month, no card.
+  // Model rows arrive only through the signed, freshness-gated catalog.
+  | 'freeai'
+  | 'blaze'
+  // Lucidity Composite, Api.Airforce and DreamPrompting expose daily free
+  // allowances; Waterfall and Logfare publish community / fair-use tiers.
+  | 'lucidity'
+  | 'airforce'
+  | 'dreamprompting'
+  | 'waterfall'
+  | 'logfare'
+  // B.AI — OpenAI-compatible gateway. Its catalog row is a live-tested,
+  // limited-time 0-credit promotion, not a recurring free allowance.
+  | 'bai'
   // AnyAPI — OpenAI-compatible gateway. Free tier is $0/no card/recurring but
   // capped at 100K tokens/day over "free and basic" models only; no RPM/RPD is
   // published. Catalog rows live in the hosted catalog (premium now, free after
   // 30 days).
   | 'anyapi'
+  // PowerTokens — OpenAI-compatible gateway (api.powertokens.ai). Free model
+  // glm-4.7-flash ($0 / 1M in+out, 0 Credits). RPM/RPD unpublished. Hosted
+  // catalog only (no migration seed), same as the anyapi/bai gateways.
+  | 'powertokens'
+  // AMD Radeon Cloud TokenFactory — OpenAI-compatible shared inference. Its
+  // rotating public-model roster is free without consuming instance credits,
+  // with recurring account-level allowance and request/concurrency controls.
+  | 'radeon'
   | 'nvidia'
   | 'mistral'
   | 'sambanova'
   | 'openrouter'
-  | 'github'
   | 'cohere'
+  // Web search APIs (#1174), not chat providers. Their keys serve POST
+  // /v1/search (and the agents' web_search tools) through the catalog's
+  // searchEngines registry; chat calls to them are rejected. See
+  // SEARCH_PLATFORMS below.
+  | 'tavily'
+  | 'exa'
+  | 'firecrawl'
+  | 'linkup'
+  | 'parallel'
+  | 'serpsearch'
+  | 'keenable'
+  | 'halx'
+  | 'aisense'
+  | 'brave'
+  | 'outcrawl'
   | 'cloudflare'
   | 'zhipu'
   | 'ollama'
@@ -89,8 +197,8 @@ export type Platform =
   // platform.agnes-ai.com (no card).
   | 'agnes'
   // Reka — OpenAI-compatible. Native multimodal models (reka-edge takes
-  // image/video); free via a recurring monthly credit grant, key from
-  // platform.reka.ai (no card).
+  // image/video). New accounts need prepaid credits (#1202); key from
+  // platform.reka.ai.
   | 'reka'
   // SiliconFlow — OpenAI-compatible. Registered for its FREE generative-media
   // models (FLUX.1-schnell image, CosyVoice2 TTS) routed via services/media.ts;
@@ -124,13 +232,68 @@ export type Platform =
   // (Google sign-in, no card, no region wall) at 10 RPM; catalog rows live in
   // the Oracle catalog (premium now, free after 30 days).
   | 'sealion'
+  // OrcaRouter — OpenAI-compatible aggregator (api.orcarouter.ai/v1). Free key
+  // from orcarouter.ai (no card); recurring rate-limited free aliases at $0
+  // (never fall back to paid). Catalog rows live in the Oracle catalog
+  // (premium now, free after the 30-day model-age gate).
+  | 'orcarouter'
+  // UnoRouter (unorouter.com) — OpenAI-compatible aggregator. The web app is a
+  // Next.js site at unorouter.com; the API lives at api.unorouter.com/v1. Free
+  // key from unorouter.com (no card); free models carry a `:free` suffix and a
+  // per-minute rate limit (429 on cap, e.g. "1 request(s) every 1 min").
+  // Live-probed 2026-08-23: /v1/models is public without a key but 401s on a
+  // wrong key, and /v1/chat/completions 401s without a key, so default key
+  // validation works. Catalog rows live in the hosted catalog (premium now,
+  // free after the 30-day model-age gate).
+  | 'unorouter'
+  // xKiro (xkiro.com) — OpenAI-compatible gateway at api.xkiro.com/v1. Free key
+  // from xkiro.com (no card); free plan is 5M tokens/day on its free models,
+  // paid models 403 on a free key.
+  // /v1/models is public (200 with no key), so key validation must probe
+  // /v1/usage, which 401s on a missing/invalid ClientApiKey. Catalog rows live
+  // in the hosted catalog (premium now, free after the 30-day model-age gate).
+  | 'xkiro'
   // ModelScope (魔搭社区, Alibaba) — OpenAI-compatible inference API
-  // (api-inference.modelscope.cn/v1). Free tier is 2000 requests/day
-  // account-wide, but calls only work after the ModelScope account is bound to
-  // an Alibaba Cloud CHINA-site (cn) account with Chinese real-name
-  // verification — tokens mint without binding, then every call 401s. Catalog
-  // rows land after community testing confirms per-model behavior (#581).
+  // (api-inference.modelscope.cn/v1). Free tier moved to magic-grain (魔粒)
+  // metering in 2026-08: ~250 魔粒/day account-wide at ~2 魔粒 per request
+  // (observed 2026-08-14) ≈ 125 requests/day, but calls only work after the
+  // ModelScope account is bound to an Alibaba Cloud CHINA-site (cn) account
+  // with Chinese real-name verification — tokens mint without binding, then
+  // every call 401s. Catalog rows land after community testing confirms
+  // per-model behavior (#581).
   | 'modelscope'
+  // ── Chinese domestic providers (#922/#923/#924) ────────────────────────────
+  // All four need Chinese real-name verification (实名认证) on the cloud account
+  // before a key will serve traffic, the same wall ModelScope hits above.
+  // LongCat is the exception worth knowing: its platform accepts an email
+  // signup from outside mainland China.
+  //
+  // Baidu Qianfan (百度千帆) — OpenAI-compatible (https://qianfan.baidubce.com/v2).
+  // The ERNIE-Speed / ERNIE-Lite / ERNIE-Tiny series are free indefinitely via
+  // pay-as-you-go billing rather than a token pool, so the ceiling is rate
+  // limits, not a balance. Baidu calls the arrangement "long-term". Real-name
+  // auth (individual or enterprise) required.
+  | 'qianfan'
+  // Volcengine Ark (火山方舟, ByteDance) — OpenAI-compatible
+  // (https://ark.cn-beijing.volces.com/api/v3). Individual developers get a
+  // RECURRING daily per-model free reward quota (raised from 500K to 2M
+  // tokens/day/model), on top of a one-time 500K new-user grant. The strongest
+  // recurring free tier of the four.
+  | 'volcengine'
+  // LongCat (Meituan / 美团) — OpenAI-compatible
+  // (https://api.longcat.chat/openai/v1); also exposes an Anthropic-compatible
+  // surface at /anthropic. Free tier is daily; the figure quoted at platform
+  // launch was 100K tokens/day. Meituan has ANNOUNCED a 50M tokens/day
+  // Flash-Lite free tier but it was described as a future plan, so it is not
+  // treated as live here.
+  | 'longcat'
+  // iFlytek Spark (讯飞星火) — OpenAI-compatible
+  // (https://spark-api-open.xf-yun.com/v1), Bearer auth using the console's
+  // APIPassword (not the APIKey/APISecret pair the older WebSocket API used).
+  // The Lite model (model id `lite`) is documented as free to call; iFlytek
+  // does not publish a token ceiling or a QPS figure for it, so neither is
+  // claimed here.
+  | 'xfyun'
   // AI Horde — free, community-powered inference (volunteer workers) via an
   // OpenAI-compatible proxy (https://oai.aihorde.net/v1). Queue-based, so calls
   // can take tens of seconds; no tool support; usage is reported as kudos, not
@@ -141,6 +304,17 @@ export type Platform =
   // User-configured OpenAI-compatible endpoint (llama.cpp, LM Studio, vLLM,
   // Ollama, any base_url). The endpoint URL lives on the api_keys row; see #117.
   | 'custom';
+
+/** Platforms whose keys serve web search (POST /v1/search and the agents'
+ *  web_search tools), never chat. Search engine rows arrive through the
+ *  catalog's `searchEngines` registry. The server keeps its own runtime copy in
+ *  server/src/lib/search-platforms.ts (shared is type-only on the server). */
+export const SEARCH_PLATFORMS = ['tavily', 'exa', 'firecrawl', 'linkup', 'parallel', 'serpsearch', 'keenable', 'brave', 'outcrawl'] as const;
+export type SearchPlatform = (typeof SEARCH_PLATFORMS)[number];
+
+export function isSearchPlatform(platform: string): platform is SearchPlatform {
+  return (SEARCH_PLATFORMS as readonly string[]).includes(platform);
+}
 
 export interface Model {
   id: number;
@@ -159,6 +333,11 @@ export interface Model {
   enabled: boolean;
   supportsVision: boolean;
   supportsTools: boolean;
+  /** 'discovered': fetched from a built-in provider's own /models because the
+   *  catalog carries no models for it (#1348). */
+  source?: 'catalog' | 'custom' | 'discovered';
+  keyId?: number | null;
+  endpointScope?: string | null;
 }
 
 // ---- Quirks ----
@@ -193,7 +372,7 @@ export type KeyStatus = 'healthy' | 'rate_limited' | 'invalid' | 'error' | 'unkn
 
 export interface ApiKeyModel {
   id: number;
-  kind: 'chat' | 'embedding' | 'image' | 'audio';
+  kind: 'chat' | 'embedding' | 'image' | 'audio' | 'transcription' | 'search' | 'decision';
   modelId: string;
   displayName: string;
   family?: string | null;
@@ -203,6 +382,8 @@ export interface ApiKeyModel {
  *  and enabled yet still skipped by the router because of these. */
 export interface ApiKeyCooldown {
   modelId: string;
+  /** Why this route is benched; 'checkin' means APINex daily website visit required. */
+  source?: 'heuristic' | 'authoritative' | 'credit' | 'tier' | 'checkin';
   expiresAtMs: number;
   remainingMs: number;
 }
@@ -213,20 +394,50 @@ export interface ApiKey {
   label: string;
   maskedKey: string;
   baseUrl: string | null;
+  /** Optional custom-endpoint group label (#1176); null = legacy single
+   *  "Custom" group. Only set on platform='custom' rows. */
+  groupLabel?: string | null;
   status: KeyStatus;
   enabled: boolean;
+  /** This row is the anonymous sentinel of a key-optional platform: there is
+   *  no credential to copy, scope or reveal. */
   keyless: boolean;
+  /** The platform works with or without a key (Kilo, OVH, AI Horde), so a key
+   *  can be added to or left off this row (#1331). */
+  keyOptional?: boolean;
   /** Whether an export file would actually contain this row. The server decides
    *  it so the dialog's "will export N keys" cannot drift from the export. */
   exportable: boolean;
   createdAt: string;
   lastCheckedAt: string | null;
+  /** Last time the key was proven to work — a valid probe verdict or a served
+   *  live request (#1493). Unlike lastCheckedAt, a transport error does not
+   *  refresh it, so "checked recently but never worked" is visible. */
+  lastHealthyAt?: string | null;
   lastHealthError: string | null;
   /** Model ids this key is limited to; null = serves every model of its
    *  platform (#657). */
   modelScope?: string[] | null;
+  /** Per-key monthly request cap (0 = unlimited, #1158). */
+  monthlyRequestCap?: number;
+  /** Per-key monthly token cap (0 = unlimited, #1158). */
+  monthlyTokenCap?: number;
+  /** Current UTC month's successful usage against the caps above, with the
+   *  ISO time of the next monthly reset. */
+  monthlyUsage?: { requests: number; tokens: number; resetsAt: string };
+  /** The per-key proxy override with its password masked (#590); '' = none. */
+  maskedProxyUrl?: string;
   models?: ApiKeyModel[];
   cooldowns?: ApiKeyCooldown[];
+  /** True for a built-in provider key whose platform the catalog carries no
+   *  models for, so the dashboard offers Fetch models on it (#1348). */
+  modelDiscovery?: boolean;
+  /** False for a provider that forbids automated key checks (LLMTR, #1459):
+   *  its keys turn healthy on their first served request, not on a probe. */
+  autoHealthCheck?: boolean;
+  /** Only sent when autoHealthCheck is false: how many of the provider's
+   *  models this install can route to (0 = nothing to serve yet). */
+  modelsAvailable?: number;
 }
 
 export interface ApiKeyCreate {
@@ -331,6 +542,11 @@ export interface ChatMessage {
   // (DeepSeek on OpenCode Zen) require it to be replayed verbatim on the next
   // turn or they 400; the proxy preserves and forwards it. See issue #255.
   reasoning_content?: string;
+  // Moonshot's "partial" prefill flag on an assistant turn: when true, the
+  // model continues the given text instead of starting a fresh turn. Only
+  // forwarded to models that understand it (Moonshot/Kimi); stripped for all
+  // other providers. See issue #1038.
+  partial?: boolean;
 }
 
 export interface ChatCompletionRequest {
@@ -367,6 +583,10 @@ export interface TokenUsage {
   // to its chars/4 estimate when absent. (#764)
   completion_tokens_details?: { reasoning_tokens?: number };
   prompt_tokens_details?: { cached_tokens?: number };
+  // Gateway-synthesized block (upstream never sent usage): flagged so a
+  // cost-accounting client can tell it apart from the upstream's real
+  // counts. (#1084)
+  estimated?: boolean;
 }
 
 export interface ChatCompletionResponse {
@@ -380,6 +600,9 @@ export interface ChatCompletionResponse {
     platform: Platform;
     model: string;
   };
+  // Anthropic auto-mode classifier results, when the upstream supplied them
+  // (#1589). Never synthesized here; absent when the upstream sends none.
+  safeguard_results?: unknown;
 }
 
 export interface ChatCompletionChunk {
@@ -398,6 +621,10 @@ export interface ChatCompletionChunk {
     finish_reason: string | null;
   }[];
   usage?: TokenUsage;
+  // Anthropic auto-mode classifier results carried on a stream chunk, when
+  // the upstream supplied them (#1589). Same rule as the non-streaming
+  // response: passed through verbatim, never synthesized.
+  safeguard_results?: unknown;
 }
 
 // ---- Analytics Types ----
@@ -484,4 +711,77 @@ export interface ProviderQuotaObservation extends ProviderQuotaState {
   endpoint: string | null;
   rawJson: string | null;
   createdAt: string;
+}
+
+export interface QuotaOutlookPool {
+  platform: Platform;
+  pool: string;
+  limit: number | null;
+  remaining: number | null;
+  remainingPct: number | null;
+  observedAt: string | null;
+  resetAt: string | null;
+  /** Successful requests through this instance during the observation window. */
+  recentRequestCount: number;
+  ratePerMin: number;
+  unavailableReason: 'quota_not_reported' | 'stale_observation' | 'reset_not_reported' | 'low_confidence' | null;
+  estimatedExhaustionAt: string | null;
+  status: 'unknown' | 'stale' | 'unavailable' | 'insufficient_data' | 'resets_first' | 'forecast' | 'exhausted';
+  warning: 'low_balance' | 'exhausting_soon' | null;
+}
+
+export interface QuotaOutlookResponse {
+  generatedAt: string;
+  observationWindowMinutes: number;
+  minimumRequests: number;
+  pools: QuotaOutlookPool[];
+}
+
+// ---- Provider Dashboard Types ----
+
+export type ProviderHealthStatus = 'healthy' | 'issues' | 'rate_limited' | 'unknown' | 'unconfigured';
+
+export interface ProviderSummary {
+  platform: Platform;
+  name: string;
+  totalKeys: number;
+  enabledKeys: number;
+  healthyKeys: number;
+  totalModels: number;
+  activeModels: number;
+  status: ProviderHealthStatus;
+  isConfigured: boolean;
+}
+
+export interface GroupedProvider {
+  id: string;
+  platform: Platform;
+  name: string;
+  url?: string;
+  baseUrl?: string | null;
+  endpointScope?: string | null;
+  keyless?: boolean;
+  keys: ApiKey[];
+  models: Model[];
+  summary: ProviderSummary;
+}
+
+export interface CustomModelCreate {
+  platform: Platform;
+  modelId: string;
+  displayName?: string;
+  contextWindow?: number | null;
+  rpmLimit?: number | null;
+  rpdLimit?: number | null;
+  tpmLimit?: number | null;
+  tpdLimit?: number | null;
+  supportsVision?: boolean;
+  supportsTools?: boolean;
+}
+
+export interface ModelTestResult {
+  success: boolean;
+  modelId: string;
+  latencyMs: number;
+  error?: string;
 }

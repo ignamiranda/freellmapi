@@ -6,6 +6,7 @@ import {
   canMakeRequest,
   canUseTokens,
   isOnCooldown,
+  getCooldownSource,
   canUseProvider,
   canUseProviderMinute,
   canUseProviderTokens,
@@ -13,23 +14,36 @@ import {
   acquireLease,
   releaseLease,
   getSoonestCooldownExpiry,
+  modelWindowUsedFraction,
 } from './ratelimit.js';
 import {
-  BANDIT_PRESETS, DEFAULT_STRATEGY, type RoutingStrategy, type RoutingWeights,
+  BANDIT_PRESETS, DEFAULT_STRATEGY, type PresetStrategy, type RoutingStrategy, type RoutingWeights,
+  type KeySelectionStrategy,
   reliabilityPosterior, expectedReliability, sampleBeta,
-  speedScore, intelligenceScore, intelligenceComposite, headroomFactor, rateLimitFactor, combineScore,
+  speedScore, intelligenceScore, intelligenceComposite, headroomFactor, rateWindowHeadroomFactor,
+  rateLimitFactor, combineScore,
+  peakAdjustedWeights, taskAdjustedWeights, TASK_WEIGHT_SHARE, isValidPeakHour, isValidTimezone,
+  DEFAULT_PEAK_HOURS, type PeakHoursConfig,
   observedSpeedRank, TIMEOUT_LATENCY_CAP_MS,
+  type HeadroomThresholds,
 } from './scoring.js';
-import { TIMEOUT_ERROR_MARKERS } from '../lib/error-classify.js';
+import { TIMEOUT_ERROR_MARKERS, isProviderMomentFailure } from '../lib/error-classify.js';
+import { checkMonthlyBudget, reserveMonthlyBudget } from './key-budget.js';
+import { cloudflareNeuronsAvailable } from './cloudflare-neurons.js';
 import { applyModelWeightOverride, getModelWeightOverrides } from './model-weight-overrides.js';
-import { modelsWithOverriddenField } from './model-state.js';
+import { modelsWithOverriddenField, getCatalogModelTombstone } from './model-state.js';
 import { parseBudget } from '../lib/budget.js';
 import { platformDropsResponseFormat } from '../lib/sampling-params.js';
+import { passesContextWindowFloor } from '../lib/min-context-window.js';
 import { isUnifyEnabled, getModelGroups, resolveRequestedIdForDispatch } from './model-groups.js';
 import { getActiveProfileId } from './profile-models.js';
+import { getClientContext } from '../lib/client-context.js';
 import { customEndpointKeyIds } from './custom-endpoint.js';
+import { isDegraded } from './degradation.js';
 import { modelStatsKey, endpointScopeForBaseUrl } from '../lib/endpoint-scope.js';
+import { isToolBenched } from '../lib/tool-capability.js';
 import { parseModelScope, scopeAllows } from '../lib/model-scope.js';
+import { getKeyQuotaHeadroom, inferQuotaPoolKey } from './provider-quota.js';
 import type { BaseProvider } from '../providers/base.js';
 import type { Platform } from '@freellmapi/shared/types.js';
 import type { Db } from '../db/types.js';
@@ -73,11 +87,18 @@ export function summarizeExhaustion(
   diag: string[] | undefined,
   soonestResetMs?: number | null,
   now = Date.now(),
+  keylessSkipped = 0,
 ): string {
   const eta = formatResetEta(soonestResetMs, now);
   const etaSuffix = eta ? ` Soonest reset ${eta}.` : '';
+  // Models dropped before the walk (#423 follow-up) are reported separately and
+  // never counted as "routes checked": they were never candidates, and folding
+  // them into the total inflates the pool the caller thinks it has.
+  const keylessSuffix = keylessSkipped > 0
+    ? ` ${keylessSkipped} model${keylessSkipped === 1 ? '' : 's'} skipped: no key configured for their platform.`
+    : '';
   if (!diag || diag.length === 0) {
-    return `All models exhausted. ${EXHAUSTION_ADVICE}${etaSuffix}`;
+    return `All models exhausted. ${EXHAUSTION_ADVICE}${etaSuffix}${keylessSuffix}`;
   }
 
   const counts: Record<string, number> = {};
@@ -108,12 +129,13 @@ export function summarizeExhaustion(
   ];
   const parts = order.filter(b => counts[b]).map(b => `${counts[b]} ${b}`);
   const total = diag.length;
-  return `All models exhausted: ${total} route${total === 1 ? '' : 's'} checked (${parts.join(', ')}). ${EXHAUSTION_ADVICE}${etaSuffix}`;
+  return `All models exhausted: ${total} route${total === 1 ? '' : 's'} checked (${parts.join(', ')}). ${EXHAUSTION_ADVICE}${etaSuffix}${keylessSuffix}`;
 }
 
 interface KeyRow {
   id: number;
   platform: string;
+  label: string | null;
   encrypted_key: string;
   iv: string;
   auth_tag: string;
@@ -163,6 +185,13 @@ export interface ChainRow {
    * answering on score alone would be a silent substitution (#651).
    */
   match_tier?: number;
+  /**
+   * The routing preset this row's chain carries (profiles.routing_strategy), or
+   * null/absent to inherit the global strategy. Selected together with the chain
+   * rows so routeRequest can rank by the chain's own preset without a second
+   * query, and without widening routeRequest's signature.
+   */
+  profile_strategy?: string | null;
 }
 
 export interface RouteResult {
@@ -171,8 +200,16 @@ export interface RouteResult {
   modelDbId: number;
   apiKey: string;
   keyId: number;
+  /**
+   * The operator-assigned api_keys.label for this key at route time (#869),
+   * null when the key is unlabeled (the column defaults to ''). Deliberately
+   * the human label, never the key id and never the credential: it is what the
+   * failover ladder can show without leaking either.
+   */
+  keyLabel: string | null;
   platform: string;
   displayName: string;
+  contextWindow: number | null;
   /**
    * The custom endpoint this route belongs to, '' for catalog platforms (#651).
    * Carried on the route so the failure path can attribute a retirement signal
@@ -323,12 +360,156 @@ export function getAllPenalties(): Array<{ modelDbId: number; count: number; pen
   return result.sort((a, b) => b.penalty - a.penalty);
 }
 
+/**
+ * Operator clear (#952): forget every model's penalty at once and report how
+ * many models were carrying one. Pairs with clearAllCooldowns — a pool stuck
+ * behind day-long benches also has its models sunk by penalties, and lifting
+ * one without the other leaves the router still avoiding them.
+ */
+export function clearAllPenalties(): number {
+  const count = getAllPenalties().length;
+  rateLimitPenalties.clear();
+  return count;
+}
+
 // ── Routing strategy (persisted) ────────────────────────────────────────────
 const STRATEGY_KEY = 'routing_strategy';
 const CUSTOM_WEIGHTS_KEY = 'routing_custom_weights';
 const EXPLORE_KEY = 'routing_explore_enabled';
+const PEAK_ADJUST_KEY = 'routing_peak_hours_adjust';
+const PEAK_START_KEY = 'routing_peak_start_hour';
+const PEAK_END_KEY = 'routing_peak_end_hour';
+const PEAK_TZ_KEY = 'routing_peak_timezone';
 const COMMUNITY_PRIOR_KEY = 'routing_community_prior';
 const COMMUNITY_PRIOR_ENABLED_KEY = 'routing_community_prior_enabled';
+// Headroom guardrail thresholds (#899): the remaining-budget fraction at which
+// demotion begins and the score floor at 0 remaining. Stored as decimals
+// (0.2 = 20%). Absent/invalid values fall back to the scoring.ts constants so
+// existing installs are untouched.
+export const HEADROOM_RAMP_START_KEY = 'routing_headroom_ramp_start';
+export const HEADROOM_FLOOR_KEY = 'routing_headroom_floor';
+
+export function getHeadroomThresholds(): { rampStart: number | undefined; floor: number | undefined } {
+  const read = (key: string): number | undefined => {
+    const raw = getSetting(key);
+    if (raw === undefined || raw.trim() === '') return undefined;
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 0 && n <= 1 ? n : undefined;
+  };
+  return { rampStart: read(HEADROOM_RAMP_START_KEY), floor: read(HEADROOM_FLOOR_KEY) };
+}
+
+// null clears a threshold back to the default; undefined leaves it untouched.
+export function setHeadroomThresholds(rampStart?: number | null, floor?: number | null): void {
+  const db = getDb();
+  const apply = (key: string, value: number | null | undefined): void => {
+    if (value === undefined) return;
+    if (value === null) {
+      db.prepare('DELETE FROM settings WHERE key = ?').run(key); // back to default
+      return;
+    }
+    if (!Number.isFinite(value) || value < 0 || value > 1) {
+      throw new Error(`Invalid value ${value} for ${key} (must be 0..1)`);
+    }
+    setSetting(key, String(value));
+  };
+  apply(HEADROOM_RAMP_START_KEY, rampStart);
+  apply(HEADROOM_FLOOR_KEY, floor);
+}
+
+// ── Minimum reliability floor (#filter) ─────────────────────────────────────
+// Operators who keep hitting models/keys with a high error rate can set a floor
+// (0..1 decimal, e.g. 0.8 = drop anything observed below 80% success). Only
+// models with enough live samples are judged; under-observed ones stay in the
+// exploration pool so cold-start models are never silently killed. Absent/invalid
+// values disable the filter (existing installs untouched).
+export const MIN_RELIABILITY_FLOOR_KEY = 'routing_min_reliability_floor';
+
+export function getMinReliabilityFloor(): number | undefined {
+  const raw = getSetting(MIN_RELIABILITY_FLOOR_KEY);
+  if (raw === undefined || raw.trim() === '') return undefined;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 && n <= 1 ? n : undefined;
+}
+
+// null clears the floor back to the default (disabled); undefined leaves it untouched.
+export function setMinReliabilityFloor(floor?: number | null): void {
+  if (floor === undefined) return;
+  if (floor === null) {
+    getDb().prepare('DELETE FROM settings WHERE key = ?').run(MIN_RELIABILITY_FLOOR_KEY);
+    return;
+  }
+  if (!Number.isFinite(floor) || floor < 0 || floor > 1) {
+    throw new Error(`Invalid value ${floor} for ${MIN_RELIABILITY_FLOOR_KEY} (must be 0..1)`);
+  }
+  setSetting(MIN_RELIABILITY_FLOOR_KEY, String(floor));
+}
+
+// ── Provider-moment failure attribution (opt-in, #1347) ────────────────────
+// When on, a failed attempt whose cause is a provider moment (429 / 5xx /
+// timeout / transport) is tagged `failure_attribution = 'provider_moment'`
+// instead of being scored as model evidence: it still steers the key (the
+// cooldown ladder is untouched), but it drops out of the reliability stats
+// and the model-level failure penalties. Off by default, so existing
+// installs keep the exact current scoring. The env var wins over the
+// dashboard setting so a self-host can pin the behaviour without the UI.
+export const PROVIDER_MOMENT_ATTRIBUTION_KEY = 'routing_provider_moment_attribution';
+
+export function isProviderMomentAttributionEnabled(): boolean {
+  const env = process.env.ROUTER_PROVIDER_MOMENT_ATTRIBUTION;
+  if (env !== undefined && env.trim() !== '') {
+    const v = env.trim().toLowerCase();
+    if (v === '1' || v === 'true' || v === 'on') return true;
+    if (v === '0' || v === 'false' || v === 'off') return false;
+  }
+  return getSetting(PROVIDER_MOMENT_ATTRIBUTION_KEY) === '1';
+}
+
+export function setProviderMomentAttribution(enabled: boolean): void {
+  if (enabled) {
+    setSetting(PROVIDER_MOMENT_ATTRIBUTION_KEY, '1');
+  } else {
+    getDb().prepare('DELETE FROM settings WHERE key = ?').run(PROVIDER_MOMENT_ATTRIBUTION_KEY);
+  }
+  // The stats cache bakes the attribution filter into its SQL, so a toggle
+  // must not wait for the cache TTL to change routing.
+  refreshStatsCache(getDb(), true);
+}
+
+// The failure_attribution value for one attempt error, or null when the
+// feature is off or the error is not a provider-moment failure. Route call
+// sites pass this straight through to logRequest.
+export function failureAttributionFor(err: any): string | null {
+  if (!isProviderMomentAttributionEnabled()) return null;
+  return isProviderMomentFailure(err) ? 'provider_moment' : null;
+}
+
+// ── Task-type weight share (persisted) ─────────────────────────────────────
+// #1127 follow-up: the bandit bias applied for a declared/derived task type
+// moves `share` of one axis onto the other (code: speed → intelligence; chat:
+// the reverse). The default matches the scoring.ts constant; operators can
+// tune it 0..1 (0 = bias disabled) without a code change. Absent/invalid
+// values fall back to the constant so existing installs are untouched.
+export const TASK_WEIGHT_SHARE_KEY = 'routing_task_weight_share';
+
+export function getTaskWeightShare(): number {
+  const raw = getSetting(TASK_WEIGHT_SHARE_KEY);
+  if (raw === undefined || raw.trim() === '') return TASK_WEIGHT_SHARE;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 && n <= 1 ? n : TASK_WEIGHT_SHARE;
+}
+
+// null clears back to the default; a value outside 0..1 throws.
+export function setTaskWeightShare(value: number | null): void {
+  if (value === null) {
+    getDb().prepare('DELETE FROM settings WHERE key = ?').run(TASK_WEIGHT_SHARE_KEY);
+    return;
+  }
+  if (!Number.isFinite(value) || value < 0 || value > 1) {
+    throw new Error(`Invalid value ${value} for ${TASK_WEIGHT_SHARE_KEY} (must be 0..1)`);
+  }
+  setSetting(TASK_WEIGHT_SHARE_KEY, String(value));
+}
 
 /** Chance per request that an unmeasured model gets tried first when the
  *  exploration toggle is on. The bandit's Thompson sampling already explores
@@ -338,7 +519,7 @@ export const EXPLORE_CHANCE = 0.1;
 /** A model counts as "has data" once its decay-weighted success+failure
  *  pseudo-count reaches this many samples. */
 export const EXPLORE_MIN_SAMPLES = 5;
-const VALID_STRATEGIES: RoutingStrategy[] = ['priority', 'balanced', 'smartest', 'fastest', 'reliable', 'custom'];
+const VALID_STRATEGIES: RoutingStrategy[] = ['priority', 'balanced', 'smartest', 'fastest', 'reliable', 'custom', 'decision'];
 
 export function getRoutingStrategy(): RoutingStrategy {
   const raw = getSetting(STRATEGY_KEY);
@@ -364,6 +545,70 @@ export function getExploreEnabled(): boolean {
 
 export function setExploreEnabled(enabled: boolean): void {
   setSetting(EXPLORE_KEY, enabled ? '1' : '0');
+}
+
+// ── Peak-hours adjustment (persisted, off by default) ──────────────────────
+// Opt-in time-of-day reweighting (#760). Everything about it is operator-set:
+// whether it runs at all, the window, and the timezone the window is read in.
+// With the flag off, weightsFor returns the presets byte-for-byte, so an
+// install that never touches this setting routes exactly as it did before.
+export function getPeakHoursConfig(): PeakHoursConfig {
+  const startRaw = Number.parseInt(getSetting(PEAK_START_KEY) ?? '', 10);
+  const endRaw = Number.parseInt(getSetting(PEAK_END_KEY) ?? '', 10);
+  const tzRaw = getSetting(PEAK_TZ_KEY);
+  return {
+    enabled: getSetting(PEAK_ADJUST_KEY) === '1',
+    startHour: isValidPeakHour(startRaw) ? startRaw : DEFAULT_PEAK_HOURS.startHour,
+    endHour: isValidPeakHour(endRaw) ? endRaw : DEFAULT_PEAK_HOURS.endHour,
+    timezone: isValidTimezone(tzRaw) ? tzRaw : DEFAULT_PEAK_HOURS.timezone,
+  };
+}
+
+/** Persist any subset of the peak-hours settings. Throws on an out-of-range
+ *  hour or an unknown IANA timezone so a bad PUT is rejected at the API rather
+ *  than silently stored and then ignored on read. */
+export function setPeakHoursConfig(patch: Partial<PeakHoursConfig>): void {
+  if (patch.startHour !== undefined && !isValidPeakHour(patch.startHour)) {
+    throw new Error('peakStartHour must be an integer between 0 and 23');
+  }
+  if (patch.endHour !== undefined && !isValidPeakHour(patch.endHour)) {
+    throw new Error('peakEndHour must be an integer between 0 and 23');
+  }
+  if (patch.timezone !== undefined && !isValidTimezone(patch.timezone)) {
+    throw new Error('peakTimezone must be a valid IANA timezone name');
+  }
+  if (patch.enabled !== undefined) setSetting(PEAK_ADJUST_KEY, patch.enabled ? '1' : '0');
+  if (patch.startHour !== undefined) setSetting(PEAK_START_KEY, String(patch.startHour));
+  if (patch.endHour !== undefined) setSetting(PEAK_END_KEY, String(patch.endHour));
+  if (patch.timezone !== undefined) setSetting(PEAK_TZ_KEY, patch.timezone);
+}
+
+// ── Key selection strategy (persisted) ─────────────────────────────────────
+// Which of a platform's several keys to reach for, once a model has been
+// picked. Independent of the routing strategy on purpose (#919): the strategy
+// enum drives the MODEL bandit, so putting a key policy in it would make
+// choosing a key policy also throw away the model ranking.
+//   'auto'            — unchanged: per-key bandit score when there is data,
+//                       round-robin otherwise.
+//   'least-remaining' — additionally rank by observed remaining quota, roomiest
+//                       key first, so the key closest to its cap is held back
+//                       instead of being the next one to 429.
+const KEY_SELECTION_KEY = 'key_selection_strategy';
+const VALID_KEY_SELECTIONS: KeySelectionStrategy[] = ['auto', 'least-remaining'];
+export const DEFAULT_KEY_SELECTION: KeySelectionStrategy = 'auto';
+
+export function getKeySelectionStrategy(): KeySelectionStrategy {
+  const raw = getSetting(KEY_SELECTION_KEY);
+  return (raw && VALID_KEY_SELECTIONS.includes(raw as KeySelectionStrategy))
+    ? (raw as KeySelectionStrategy)
+    : DEFAULT_KEY_SELECTION;
+}
+
+export function setKeySelectionStrategy(strategy: KeySelectionStrategy): void {
+  if (!VALID_KEY_SELECTIONS.includes(strategy)) {
+    throw new Error(`Unknown key selection strategy: ${strategy}`);
+  }
+  setSetting(KEY_SELECTION_KEY, strategy);
 }
 
 // ── Custom weights (persisted) ──────────────────────────────────────────────
@@ -509,10 +754,37 @@ export function setCommunityPriors(priors: CommunityPriorMap): number {
   return Object.keys(clean).length;
 }
 
+/** Active weights plus whether the peak-hours adjustment (#760) changed them.
+ *  With the setting off (the default) `weights` is the preset itself and
+ *  `adjusted` is false, so nothing about routing moves with the clock.
+ *  priority/custom are the operator's explicit choice and are never rewritten. */
+function weightsWithPeak(strategy: RoutingStrategy): { weights: RoutingWeights | null; adjusted: boolean } {
+  if (strategy === 'priority') return { weights: null, adjusted: false };
+  if (strategy === 'custom') return { weights: getCustomWeights(), adjusted: false };
+  // 'decision' outside a picked request (display, fusion, background) scores
+  // as Balanced, the same preset an unsure or unavailable decision falls to.
+  if (strategy === 'decision') return weightsWithPeak('balanced');
+  return peakAdjustedWeights(BANDIT_PRESETS[strategy], strategy, getPeakHoursConfig());
+}
+
+/** The strategy THIS request routes with. Under 'decision' (#1354) that is the
+ *  preset the decision model picked for the request, else Balanced; every
+ *  other strategy is used as set. */
+export function effectiveRoutingStrategy(): RoutingStrategy {
+  const strategy = getRoutingStrategy();
+  if (strategy !== 'decision') return strategy;
+  return getClientContext().routingStrategy ?? 'balanced';
+}
+
 function weightsFor(strategy: RoutingStrategy): RoutingWeights | null {
-  if (strategy === 'priority') return null;
-  if (strategy === 'custom') return getCustomWeights();
-  return BANDIT_PRESETS[strategy];
+  return weightsWithPeak(strategy).weights;
+}
+
+/** The weight vector routing will use right now for the active strategy, and
+ *  whether the peak-hours adjustment moved it. Cheap (settings reads only) —
+ *  for the PUT /routing echo, which must not pay for a full score sweep. */
+export function getActiveRoutingWeights(): { weights: RoutingWeights | null; adjusted: boolean } {
+  return weightsWithPeak(getRoutingStrategy());
 }
 
 // ── Analytics stats cache (decay-weighted) ──────────────────────────────────
@@ -594,6 +866,13 @@ export function refreshStatsCache(db: Db, force = false): void {
   // count × ≤7 day buckets — so the finer grain keeps the same one-query,
   // 60s-cached shape. Aggregated two ways below: rolled up per model (ordering)
   // and per key (in-model key selection, #580).
+  // #1347 (PR 1): with provider-moment attribution on, tagged rows are the
+  // provider's bad minute, not the model — keep them out of every aggregate
+  // here (reliability denominator, timeouts, speed) exactly like 'canceled'
+  // rows are kept out today.
+  const pmExcluded = isProviderMomentAttributionEnabled()
+    ? " AND (failure_attribution IS NULL OR failure_attribution <> 'provider_moment')"
+    : '';
   const buckets = db.prepare(`
     SELECT platform, model_id, key_id,
       CAST((julianday('now') - julianday(created_at)) AS INTEGER) AS age_days,
@@ -606,7 +885,7 @@ export function refreshStatsCache(db: Db, force = false): void {
       SUM(CASE WHEN ${IS_TIMEOUT_SQL} THEN 1 ELSE 0 END) AS timeouts,
       SUM(CASE WHEN ${IS_TIMEOUT_SQL} THEN MIN(MAX(latency_ms, 0), ${TIMEOUT_LATENCY_CAP_MS}) ELSE 0 END) AS timeout_lat
     FROM requests
-    WHERE created_at >= ? AND status <> 'canceled'
+    WHERE created_at >= ? AND status <> 'canceled'${pmExcluded}
     GROUP BY platform, model_id, key_id, age_days
   `).all(since) as Array<{
     platform: string; model_id: string; key_id: number | null; age_days: number; total: number; successes: number;
@@ -801,11 +1080,22 @@ interface ScoredEntry {
 // must scale to match or the headroom guardrail damps a multi-key model to the
 // floor after just one account's worth of tokens.
 function usableKeyCountsByPlatform(db: Db): Map<string, number> {
+  // Per-request GROUP BY on api_keys; only changes on key writes. Real-time
+  // correctness is backed by selectKeyForModel's live per-key checks — a stale
+  // count can at worst walk one extra candidate, never route to a dead key.
+  // ponytail: 5s TTL instead of write-point invalidation; per-write hooks if that ever matters.
+  if (cachesEnabled() && keyCountsCache && keyCountsCache.db === db && Date.now() - keyCountsCache.at < KEY_COUNTS_TTL_MS) {
+    return keyCountsCache.map;
+  }
   const rows = db.prepare(
     "SELECT platform, COUNT(*) AS count FROM api_keys WHERE enabled = 1 AND status IN ('healthy', 'unknown') GROUP BY platform"
   ).all() as { platform: string; count: number }[];
-  return new Map(rows.map(r => [r.platform, r.count]));
+  const map = new Map(rows.map(r => [r.platform, r.count]));
+  keyCountsCache = { db, at: Date.now(), map };
+  return map;
 }
+const KEY_COUNTS_TTL_MS = 5_000;
+let keyCountsCache: { db: Db; at: number; map: Map<string, number> } | null = null;
 
 function scoreChainEntry(
   entry: ChainRow,
@@ -814,6 +1104,7 @@ function scoreChainEntry(
   intelMax: number,
   sampled: boolean,
   keyCounts: Map<string, number>,
+  headroomCfg: HeadroomThresholds,
 ): ScoredEntry {
   const stats = statsCache?.get(modelStatsKey(entry.platform, entry.model_id, entry.endpoint_scope));
   const successes = stats?.successes ?? 0;
@@ -837,7 +1128,32 @@ function scoreChainEntry(
   // matching the pooled `monthlyUsedTokens` aggregate (#456). Math.max(1, …) so a
   // model whose platform currently has no usable key isn't handed a 0 budget.
   const budget = parseBudget(entry.monthly_token_budget) * Math.max(1, keyCounts.get(entry.platform) ?? 1);
-  const headroom = headroomFactor(stats?.monthlyUsedTokens ?? 0, budget);
+  // Tunable headroom thresholds (#899): persisted overrides for when demotion
+  // starts and its floor; absent settings keep the scoring.ts defaults. Read
+  // ONCE per chain by the caller, not per entry — getSetting is an uncached
+  // SELECT, so reading it here cost two extra SQLite round-trips per model per
+  // request, the same reason `weights` and `keyCounts` are hoisted.
+  const monthlyHeadroom = headroomFactor(stats?.monthlyUsedTokens ?? 0, budget, headroomCfg);
+
+  // The same guardrail, driven by live rpm/rpd/tpm/tpd utilization instead of
+  // the monthly budget (#899). Most free tiers publish a daily request or token
+  // cap and no monthly figure at all, so without this a model sits at score #1
+  // until the request that finally 429s it. Reads a snapshot memoised inside
+  // ratelimit.ts, so this costs no query per model per request.
+  const windowHeadroom = rateWindowHeadroomFactor(
+    modelWindowUsedFraction(
+      { platform: entry.platform, modelId: entry.model_id, keyId: entry.key_id },
+      { rpm: entry.rpm_limit, rpd: entry.rpd_limit, tpm: entry.tpm_limit, tpd: entry.tpd_limit },
+    ),
+    headroomCfg,
+  );
+
+  // The WORSE of the two, not their product: both express the same "this model
+  // is close to burning out" opinion on different meters, and multiplying them
+  // would push a model that is low on both to floor², below the floor the
+  // operator configured. Taking the binding constraint keeps the floor meaning
+  // what it says — the same rule getKeyQuotaHeadroom applies across metrics.
+  const headroom = Math.min(monthlyHeadroom, windowHeadroom);
   const rl = rateLimitFactor(getPenalty(entry.model_db_id));
 
   // Per-model env overrides (#738) scale the final score so a slow or
@@ -848,6 +1164,37 @@ function scoreChainEntry(
     entry.model_id,
   );
   return { axes: { reliability, speed, intelligence }, headroom, rateLimit: rl, score };
+}
+
+/**
+ * Drop models whose observed success rate sits below the operator's reliability
+ * floor. Under-observed models (fewer than EXPLORE_MIN_SAMPLES live samples)
+ * are kept so cold-start models stay in the exploration pool. If the floor would
+ * empty the whole chain, the filter is skipped entirely — better a possibly-flaky
+ * model than no model at all. #filter.
+ */
+export function applyReliabilityFloor(chain: ChainRow[]): ChainRow[] {
+  const floor = getMinReliabilityFloor();
+  if (floor === undefined) return chain;
+
+  const kept: ChainRow[] = [];
+  const dropped: ChainRow[] = [];
+  for (const e of chain) {
+    const stats = statsCache?.get(modelStatsKey(e.platform, e.model_id, e.endpoint_scope));
+    const total = (stats?.successes ?? 0) + (stats?.failures ?? 0);
+    if (total < EXPLORE_MIN_SAMPLES) {
+      kept.push(e); // not enough signal yet — keep exploring
+      continue;
+    }
+    const rel = expectedReliability(
+      stats!.successes, stats!.failures,
+      activeCommunityPrior(e.platform, e.model_id, e.endpoint_scope),
+    );
+    if (rel < floor) dropped.push(e);
+    else kept.push(e);
+  }
+  // Safety valve: never leave routing with an empty candidate set.
+  return kept.length > 0 ? kept : chain;
 }
 
 /**
@@ -863,53 +1210,86 @@ function scoreChainEntry(
  * faithful reflection of the user's picked strategy, not a re-sampled draw each
  * request. Priority mode is deterministic either way.
  */
-function orderChain(chain: ChainRow[], strategy: RoutingStrategy, sampled = true): ChainRow[] {
+function orderChain(chain: ChainRow[], strategy: RoutingStrategy, sampled = true, task?: 'code' | 'chat'): ChainRow[] {
   // Tier first, always: it is the one ordering input that score must not be able
   // to override (see ChainRow.match_tier). Zero for every chain built anywhere
   // else, so this is a no-op outside slug-fallback resolution.
   const tier = (e: ChainRow) => e.match_tier ?? 0;
-  const weights = weightsFor(strategy);
+  let weights = weightsFor(strategy);
   if (!weights) {
-    // Legacy priority mode: base priority + 429 penalty, ascending.
+    // Legacy priority mode: manual chain order + the 429/failure penalty,
+    // ascending.
+    //
+    // The penalty is denominated in PRIORITY POSITIONS — PENALTY_PER_429 = 3
+    // positions per rate limit, PENALTY_PER_FAIL = 1 per upstream failure,
+    // capped at MAX_PENALTY = 10 — so adding it to the RAW priority only ever
+    // reorders a chain whose neighbours sit within 10 of each other. Nothing
+    // guarantees that, and several ordinary paths guarantee the opposite:
+    //   - PUT /api/fallback validates `priority` as a bare z.number(), so any
+    //     spacing the caller likes (10 / 20 / 30) is persisted verbatim;
+    //   - the seed and sort-preset paths number the WHOLE catalog 1..N, while
+    //     this chain is only the ENABLED subset (`JOIN models m ON
+    //     m.enabled = 1`) — switching models off punches arbitrarily large
+    //     holes in the surviving sequence;
+    //   - resolveModelGroupCandidates hydrates scattered group members with
+    //     whatever COALESCE(fc.priority, 0) they happen to carry.
+    // On any of those the penalty was silently INERT: a model 429-ing every
+    // single request stayed pinned at the head of the chain forever, and the
+    // routing panel's "effective priority" claimed a demotion that never
+    // happened.
+    //
+    // So rank first, then penalize. Sort by the manual priority, re-number the
+    // survivors densely 1..N, and add the penalty to THAT rank. Dense ranking
+    // is monotonic in priority, so an unpenalized chain comes out in exactly
+    // the order the user arranged (tier still dominates as the outer sort key,
+    // and the raw priority remains the tiebreaker); the difference is that one
+    // penalty position now means what it says — one position.
     return chain
-      .map(e => ({ e, eff: e.priority + getPenalty(e.model_db_id) }))
-      .sort((a, b) => tier(a.e) - tier(b.e) || a.eff - b.eff || a.e.priority - b.e.priority)
+      .map((e, i) => ({ e, i }))
+      .sort((a, b) => a.e.priority - b.e.priority || a.i - b.i)
+      .map(({ e, i }, rank) => ({ e, i, eff: rank + 1 + getPenalty(e.model_db_id) }))
+      .sort((a, b) => tier(a.e) - tier(b.e) || a.eff - b.eff || a.e.priority - b.e.priority || a.i - b.i)
       .map(x => x.e);
   }
+
+  // Task-type bias (#1127): a client-declared/derived task type moves part of
+  // one axis onto the other (code: speed → intelligence; chat: the reverse).
+  // Applied AFTER the peak-hours adjustment, on the same weights the rest of
+  // the chain scores with; opt-in, so absent a signal the preset stands.
+  // `fastest`, `reliable` and `custom` are exempt (see TASK_EXEMPT_STRATEGIES),
+  // and the share is operator-tunable via settings (0 disables the bias).
+  if (task) {
+    const adjusted = taskAdjustedWeights(weights, task, strategy, getTaskWeightShare());
+    weights = adjusted.adjusted ? adjusted.weights : weights;
+  }
+
+  // Reliability floor: drop chronically-failing models before scoring (#filter).
+  chain = applyReliabilityFloor(chain);
 
   const composites = chain.map(e => intelligenceComposite(e.size_label, e.intelligence_rank));
   const intelMin = composites.length ? Math.min(...composites) : 0;
   const intelMax = composites.length ? Math.max(...composites) : 0;
   const keyCounts = usableKeyCountsByPlatform(getDb());
+  const headroomCfg = getHeadroomThresholds();
 
   return chain
-    .map(e => ({ e, s: scoreChainEntry(e, weights, intelMin, intelMax, sampled, keyCounts).score }))
+    .map(e => ({ e, s: scoreChainEntry(e, weights, intelMin, intelMax, sampled, keyCounts, headroomCfg).score }))
     // Higher score first WITHIN a tier; manual priority breaks ties so the chain
     // still matters.
     .sort((a, b) => tier(a.e) - tier(b.e) || b.s - a.s || a.e.priority - b.e.priority)
     .map(x => x.e);
 }
 
-/**
- * Route a request to the best available model.
- *
- * Ordering depends on the configured strategy (see orderChain). Everything
- * downstream — key round-robin, cooldowns, token pre-checks, custom base_url
- * resolution, vision filtering, sticky sessions — is strategy-independent.
- *
- * If preferredModelDbId is set, that model gets tried FIRST (sticky sessions).
- * This prevents hallucination from model switching mid-conversation.
- *
- * @param estimatedTokens - estimated total tokens for rate limit check
- * @param skipKeys - set of "platform:modelId:keyId" to skip (failed on this request)
- * @param preferredModelDbId - try this model first (sticky session)
- * @param requireVision - only consider models that accept image input (#118)
- * @param requireTools - only consider models that emit structured tool_calls
- * @param skipPlatforms - platforms ruled out for the rest of this request (#788)
- */
 export interface ResolvedChain {
   chain: ChainRow[];
   strategyKey: string;
+  /** Set for the global-sort aliases (`auto:smart`, `auto:fast`, …): the
+   *  preset their axis maps to. routeRequest re-orders whatever chain it is
+   *  handed under the GLOBAL strategy, which silently threw the alias's
+   *  ordering away (#1628) — callers must pass this through so the request is
+   *  scored under the axis the client asked for. Absent for plain `auto` and
+   *  `auto:<chain-name>`, where the operator's global strategy is what governs. */
+  strategyOverride?: PresetStrategy;
 }
 
 const GLOBAL_SORT_ALIASES: Record<string, string> = {
@@ -920,34 +1300,79 @@ const GLOBAL_SORT_ALIASES: Record<string, string> = {
   balanced: 'balanced',
 };
 
+/** The routing preset each global-sort axis stands for. Shared by the chain
+ *  sort in getChainByGlobalSort and by ResolvedChain.strategyOverride, so the
+ *  order the alias resolves to and the order routeRequest re-sorts with can
+ *  never drift apart. `auto:cheap` is budget-leaning but keeps the balanced
+ *  blend — everything in this pool is already free (see the API docs). */
+const GLOBAL_AXIS_STRATEGY: Record<string, PresetStrategy> = {
+  smart: 'smartest',
+  fast: 'fastest',
+  cheap: 'balanced',
+  reliable: 'reliable',
+  balanced: 'balanced',
+};
+
+/**
+ * The chain auto-routing walks.
+ *
+ * When a profile is active it IS the chain, empty or not (#1021). Falling
+ * through to `fallback_config` on an empty one meant a chain the operator had
+ * deliberately built by hand — or had not filled in yet — silently routed over
+ * the entire catalog instead, while the same chain addressed by name
+ * (`auto:<name>`) correctly refused. `fallback_config` is the chain only for an
+ * install with no profile at all.
+ */
+// Chain cache: the active chain only changes on admin writes (models/profiles/
+// fallback_config), not per request — but routeRequest used to re-run the JOIN
+// on every request (synchronously, on the event loop). Cache by db+profileId
+// with a 1s TTL safety net; a profile switch changes profileId so it takes
+// effect immediately. Copy on return: callers like routeRequest splice/unshift.
+// Bypassed under NODE_ENV=test: suites write chain tables via raw SQL and route
+// immediately afterwards.
+let chainCache: { db: Db; profileId: number | null; rows: ChainRow[]; at: number } | null = null;
+const CHAIN_CACHE_TTL_MS = 1_000;
+
+function cachesEnabled(): boolean {
+  return process.env.NODE_ENV !== 'test';
+}
+
 function getActiveChain(db: Db): ChainRow[] {
   const profileId = getActiveProfileId(db);
+  if (cachesEnabled() && chainCache && chainCache.db === db && chainCache.profileId === profileId
+      && Date.now() - chainCache.at < CHAIN_CACHE_TTL_MS) {
+    return chainCache.rows.slice();
+  }
+  let rows: ChainRow[];
   if (profileId != null) {
-    const chain = db.prepare(`
+    rows = db.prepare(`
       SELECT pm.model_db_id, pm.priority, pm.enabled,
+             p.routing_strategy AS profile_strategy,
              m.platform, m.model_id, m.display_name, m.intelligence_rank,
              m.size_label, m.monthly_token_budget,
              m.rpm_limit, m.rpd_limit, m.tpm_limit, m.tpd_limit, m.supports_vision,
              m.supports_tools, m.context_window, m.key_id, m.endpoint_scope
       FROM profile_models pm
       JOIN models m ON m.id = pm.model_db_id AND m.enabled = 1
+      JOIN profiles p ON p.id = pm.profile_id
       WHERE pm.profile_id = ?
       ORDER BY pm.priority ASC
     `).all(profileId) as ChainRow[];
-    
-    if (chain.length > 0) return chain;
+  } else {
+    rows = db.prepare(`
+      SELECT fc.model_db_id, fc.priority, fc.enabled,
+             NULL AS profile_strategy,
+             m.platform, m.model_id, m.display_name, m.intelligence_rank,
+             m.size_label, m.monthly_token_budget,
+             m.rpm_limit, m.rpd_limit, m.tpm_limit, m.tpd_limit, m.supports_vision,
+             m.supports_tools, m.context_window, m.key_id, m.endpoint_scope
+      FROM fallback_config fc
+      JOIN models m ON m.id = fc.model_db_id AND m.enabled = 1
+      ORDER BY fc.priority ASC
+    `).all() as ChainRow[];
   }
-
-  return db.prepare(`
-    SELECT fc.model_db_id, fc.priority, fc.enabled,
-           m.platform, m.model_id, m.display_name, m.intelligence_rank,
-           m.size_label, m.monthly_token_budget,
-           m.rpm_limit, m.rpd_limit, m.tpm_limit, m.tpd_limit, m.supports_vision,
-           m.supports_tools, m.context_window, m.key_id, m.endpoint_scope
-    FROM fallback_config fc
-    JOIN models m ON m.id = fc.model_db_id AND m.enabled = 1
-    ORDER BY fc.priority ASC
-  `).all() as ChainRow[];
+  chainCache = { db, profileId, rows, at: Date.now() };
+  return rows.slice();
 }
 
 function getChainByProfileName(db: Db, name: string): ChainRow[] | null {
@@ -956,12 +1381,14 @@ function getChainByProfileName(db: Db, name: string): ChainRow[] | null {
 
   return db.prepare(`
     SELECT pm.model_db_id, pm.priority, pm.enabled,
+           p.routing_strategy AS profile_strategy,
            m.platform, m.model_id, m.display_name, m.intelligence_rank,
            m.size_label, m.monthly_token_budget,
            m.rpm_limit, m.rpd_limit, m.tpm_limit, m.tpd_limit, m.supports_vision,
            m.supports_tools, m.context_window, m.key_id, m.endpoint_scope
     FROM profile_models pm
     JOIN models m ON m.id = pm.model_db_id AND m.enabled = 1
+    JOIN profiles p ON p.id = pm.profile_id
     WHERE pm.profile_id = ?
     ORDER BY pm.priority ASC
   `).all(profile.id) as ChainRow[];
@@ -988,33 +1415,50 @@ function getChainByGlobalSort(db: Db, globalAxis: string): ChainRow[] {
     WHERE m.enabled = 1 AND ${chainEnabled}
   `).all(...(profileId != null ? [profileId] : [])) as ChainRow[];
 
-  const strategyMap: Record<string, RoutingStrategy> = {
-    'smart': 'smartest',
-    'fast': 'fastest',
-    'cheap': 'balanced',
-    'reliable': 'reliable',
-    'balanced': 'balanced'
-  };
-  const strat = strategyMap[globalAxis] || 'balanced';
+  const strat = GLOBAL_AXIS_STRATEGY[globalAxis] ?? 'balanced';
   
   return orderChain(allEnabled, strat);
+}
+
+/**
+ * The active chain, or a client-facing refusal when it has nothing enabled.
+ *
+ * Mirrors what `auto:<name>` already does for a named chain: say the chain is
+ * empty rather than routing the request over models the operator never put in
+ * it. Only when a profile is active — a legacy install with none keeps the
+ * ordinary "all models exhausted" exhaustion path.
+ */
+function activeChainOrThrow(db: Db): ChainRow[] {
+  const chain = getActiveChain(db);
+  if (chain.some(entry => entry.enabled)) return chain;
+
+  const profileId = getActiveProfileId(db);
+  if (profileId == null) return chain;
+
+  const profile = db.prepare('SELECT name FROM profiles WHERE id = ?').get(profileId) as { name: string } | undefined;
+  const err = new Error(
+    `The active fallback chain${profile ? ` '${profile.name}'` : ''} has no enabled models. `
+    + 'Enable models for it on the Models page, switch the active chain, or name another one with "auto:<chain>".',
+  ) as any;
+  err.status = 400;
+  throw err;
 }
 
 export function resolveRoutingChain(modelString: string | undefined): ResolvedChain {
   const db = getDb();
 
   if (!modelString || modelString.toLowerCase() === 'auto') {
-    return { chain: getActiveChain(db), strategyKey: 'auto' };
+    return { chain: activeChainOrThrow(db), strategyKey: 'auto' };
   }
 
   const lower = modelString.toLowerCase();
   if (!lower.startsWith('auto:')) {
-    return { chain: getActiveChain(db), strategyKey: 'auto' };
+    return { chain: activeChainOrThrow(db), strategyKey: 'auto' };
   }
 
   const suffix = lower.slice('auto:'.length).trim();
   if (!suffix) {
-    return { chain: getActiveChain(db), strategyKey: 'auto' };
+    return { chain: activeChainOrThrow(db), strategyKey: 'auto' };
   }
 
   const globalAxis = GLOBAL_SORT_ALIASES[suffix];
@@ -1025,7 +1469,13 @@ export function resolveRoutingChain(modelString: string | undefined): ResolvedCh
       err.status = 400;
       throw err;
     }
-    return { chain, strategyKey: `auto:${globalAxis}` };
+    return {
+      chain,
+      strategyKey: `auto:${globalAxis}`,
+      // The caller must score this chain under the alias's preset, not the
+      // global one — see ResolvedChain.strategyOverride (#1628).
+      strategyOverride: GLOBAL_AXIS_STRATEGY[globalAxis] ?? 'balanced',
+    };
   }
 
   const chain = getChainByProfileName(db, suffix);
@@ -1078,6 +1528,48 @@ function orderKeysByScore(entry: ChainRow, keys: KeyRow[]): KeyRow[] | null {
     .map(x => x.k);
 }
 
+/** Headroom assumed for a key the quota tracker has never seen. Neutral on
+ *  purpose: an unobserved budget is no reason to prefer a key (it could be
+ *  drained) and no reason to avoid one (it could be untouched), so it sorts
+ *  between an exhausted key and a fresh one and otherwise keeps its incoming
+ *  round-robin position. */
+const UNKNOWN_QUOTA_HEADROOM = 0.5;
+
+/**
+ * Whether remaining-quota weighting is meaningful for this chain entry: the
+ * operator asked for it AND the platform meters its keys separately.
+ *
+ * An account-scoped pool ('<platform>::account') is ONE budget every key of the
+ * account draws down, so "which key has more left" has no answer — every key
+ * reports the same number, and reordering on it would only churn the rotation
+ * for nothing (#919).
+ */
+function quotaWeightingApplies(entry: ChainRow): boolean {
+  if (getKeySelectionStrategy() !== 'least-remaining') return false;
+  return !inferQuotaPoolKey(entry.platform as Platform, entry.model_id).endsWith('::account');
+}
+
+/**
+ * Re-order an already-ordered candidate list by observed remaining quota,
+ * roomiest first (#919 — the issue asks for higher-remaining-first, so the key
+ * nearest its cap is tried last, not first).
+ *
+ * Deliberately a SORT over the caller's list rather than a second walk: the
+ * incoming order is the round-robin rotation (or the per-key bandit ranking),
+ * and Array#sort is stable, so keys with equal headroom — including the common
+ * case of no observations at all — keep exactly the order they would have had.
+ * Every gate, the custom-endpoint filter and the skip tally stay in the one
+ * walk that follows.
+ */
+function orderKeysByRemainingQuota(entry: ChainRow, ordered: KeyRow[]): KeyRow[] {
+  const headroom = getKeyQuotaHeadroom(entry.platform as Platform);
+  if (headroom.size === 0) return ordered;
+  // Hoisted out of the comparator: sort calls it O(n log n) times, and the
+  // lookup below must not re-derive anything per comparison.
+  const room = new Map(ordered.map(k => [k.id, headroom.get(k.id) ?? UNKNOWN_QUOTA_HEADROOM]));
+  return [...ordered].sort((a, b) => room.get(b.id)! - room.get(a.id)!);
+}
+
 /**
  * Pick a usable key for ONE model and build its RouteResult, or return null if
  * the model has no key that can serve the request right now (all cooled down,
@@ -1089,6 +1581,20 @@ function orderKeysByScore(entry: ChainRow, keys: KeyRow[]): KeyRow[] | null {
  * Request-level filters (vision/tools/context window) stay in the caller; this
  * only does key selection + accounting pre-checks.
  */
+// Key decryption cache: AES-GCM decrypt of every candidate key used to run on
+// each routing pass. Keyed by ciphertext — a rotated/updated key changes its
+// encrypted_key, so stale entries can never be served and there is no hook to
+// wire. ponytail: unbounded Map; a keys page refresh prunes nothing, but one
+// entry is ~64 bytes and key counts are human-scale.
+const decryptCache = new Map<number, { ct: string; plain: string }>();
+function cachedDecrypt(keyId: number, ct: string, iv: string, authTag: string): string {
+  const hit = decryptCache.get(keyId);
+  if (hit && hit.ct === ct) return hit.plain;
+  const plain = decrypt(ct, iv, authTag);
+  decryptCache.set(keyId, { ct, plain });
+  return plain;
+}
+
 function selectKeyForModel(entry: ChainRow, estimatedTokens: number, skipKeys?: Set<string>, diag?: string[]): RouteResult | null {
   const db = getDb();
   const label = `${entry.platform}/${entry.model_id}`;
@@ -1098,6 +1604,14 @@ function selectKeyForModel(entry: ChainRow, estimatedTokens: number, skipKeys?: 
     return null;
   }
   const provider = getProvider(entry.platform as Platform)!;
+  // #1741: legacy rows can exist for platforms whose adapter refuses chat
+  // (registered before the gate). They can only ever fail, so drop them from
+  // the walk here instead of spending an attempt and a cooldown on each.
+  // Strictly false, not falsy: mocked providers in tests may omit the flag.
+  if (provider.supportsChat === false) {
+    diag?.push(`${label}: platform does not serve chat completions`);
+    return null;
+  }
 
   const allKeys = db.prepare(
     "SELECT * FROM api_keys WHERE platform = ? AND enabled = 1 AND status IN ('healthy', 'unknown')"
@@ -1139,7 +1653,16 @@ function selectKeyForModel(entry: ChainRow, estimatedTokens: number, skipKeys?: 
   // cursor over the platform's key list (#651).
   const rrKey = modelStatsKey(entry.platform, entry.model_id, entry.endpoint_scope);
   let idx = roundRobinIndex.get(rrKey) ?? 0;
-  const ranked = orderKeysByScore(entry, keys);
+  let ranked = orderKeysByScore(entry, keys);
+
+  // Remaining-quota weighting (#919) layers on top: it re-sorts whatever order
+  // we were going to walk anyway — the bandit ranking when there is per-key
+  // data, otherwise the round-robin rotation starting at the live cursor — so
+  // ties fall back to that order instead of to rowid.
+  if (keys.length > 1 && quotaWeightingApplies(entry)) {
+    const base = ranked ?? Array.from({ length: keys.length }, (_, i) => keys[(idx + i) % keys.length]);
+    ranked = orderKeysByRemainingQuota(entry, base);
+  }
 
   // A custom model belongs to exactly one endpoint (#212), but an endpoint can
   // hold several credentials — so the pool is every key on the same base_url,
@@ -1158,7 +1681,14 @@ function selectKeyForModel(entry: ChainRow, estimatedTokens: number, skipKeys?: 
     const skipId = `${entry.platform}:${entry.model_id}:${key.id}`;
     if (skipKeys?.has(skipId)) { note('already-failed-this-request'); continue; }
 
-    if (isOnCooldown(entry.platform, entry.model_id, key.id)) { note('cooldown'); continue; }
+    if (isOnCooldown(entry.platform, entry.model_id, key.id)) {
+      // APINex's required website visit is not a spent token or RPM budget.
+      // Preserve this reason in zero-attempt routing diagnostics so DSH can
+      // show actionable instructions even after the initial 402 was benched.
+      const checkin = entry.platform === 'apinex' && getCooldownSource(entry.platform, entry.model_id, key.id) === 'checkin';
+      note(checkin ? 'checkin-required' : 'cooldown');
+      continue;
+    }
     if (!canUseProvider(entry.platform, key.id)) { note('provider-daily-cap'); continue; }
     // Account-wide per-minute budget, checked before the per-model gates: a model
     // with a NULL rpm_limit would otherwise sail past them and spend a budget its
@@ -1171,16 +1701,25 @@ function selectKeyForModel(entry: ChainRow, estimatedTokens: number, skipKeys?: 
     if (!canMakeRequest(entry.platform, entry.model_id, key.id, limits)) { note('rpm/rpd-limit'); continue; }
     if (!canUseTokens(entry.platform, entry.model_id, key.id, estimatedTokens, limits)) { note('tpm/tpd-limit'); continue; }
     if (!canUseProviderTokens(entry.platform, key.id, entry.model_id, estimatedTokens)) { note('provider-daily-token-cap'); continue; }
+    // Monthly budget (#1158): a key whose request/token caps are spent for the
+    // current UTC month is not a candidate — same skip semantics as the daily
+    // gates above. The Retry-After (next-month boundary) surfaces through the
+    // fallback exhaustion path rather than blocking here.
+    if (!checkMonthlyBudget(key.id, estimatedTokens).allowed) { note('monthly-budget-cap'); continue; }
 
     let decryptedKey: string;
     try {
-      decryptedKey = decrypt(key.encrypted_key, key.iv, key.auth_tag);
+      decryptedKey = cachedDecrypt(key.id, key.encrypted_key, key.iv, key.auth_tag);
     } catch {
       db.prepare("UPDATE api_keys SET status = 'error', last_checked_at = datetime('now') WHERE id = ?")
         .run(key.id);
       note('decrypt-error');
       continue;
     }
+    // Workers AI's free neurons are per ACCOUNT, and on Workers Paid nothing
+    // upstream says when they are gone: Cloudflare bills instead. Skip a key
+    // whose account has reached today's neuron cap (services/cloudflare-neurons.ts).
+    if (entry.platform === 'cloudflare' && !cloudflareNeuronsAvailable(decryptedKey)) { note('cloudflare-neuron-cap'); continue; }
 
     const resolvedProvider = entry.platform === 'custom'
       ? resolveProvider('custom', key.base_url)
@@ -1190,6 +1729,9 @@ function selectKeyForModel(entry: ChainRow, estimatedTokens: number, skipKeys?: 
     roundRobinIndex.set(rrKey, idx);
     // Taken only once the key has cleared every gate and is definitely being
     // returned, so a rejected candidate never consumes concurrency budget.
+    const proxyUrl = decryptProxyUrl(key);
+    const budget = reserveMonthlyBudget(key.id, estimatedTokens);
+    if (!budget.allowed) { note('monthly-budget-cap'); continue; }
     const leaseId = acquireLease(entry.platform, entry.model_id, key.id, estimatedTokens);
     return {
       provider: resolvedProvider,
@@ -1197,14 +1739,16 @@ function selectKeyForModel(entry: ChainRow, estimatedTokens: number, skipKeys?: 
       modelDbId: entry.model_db_id,
       apiKey: decryptedKey,
       keyId: key.id,
+      keyLabel: key.label || null,
       // Decrypted once here, at the point the row is already in hand (#590).
-      proxyUrl: decryptProxyUrl(key),
+      proxyUrl,
       platform: entry.platform,
       displayName: entry.display_name,
+      contextWindow: entry.context_window,
       endpointScope: entry.endpoint_scope ?? '',
       rpdLimit: limits.rpd,
       tpdLimit: limits.tpd,
-      release: () => releaseLease(leaseId),
+      release: () => { releaseLease(leaseId); budget.release(); },
     };
   }
 
@@ -1270,9 +1814,26 @@ export function hasOtherUsableKey(modelDbId: number, excludingKeyId: number, ski
     // TPM/TPD ceiling.
     if (!canUseTokens(m.platform, m.model_id, k.id, 1, limits)) continue;
     if (!canUseProviderTokens(m.platform, k.id, m.model_id, 1)) continue;
+    // Monthly budget (#1158): selectKeyForModel refuses a key whose caps are
+    // spent for the month, so it is not a usable alternative either. Without
+    // this gate a fully capped model listed `ready` on /v1/models (#1100) and
+    // a capped sibling wrongly suppressed the model-level 429 penalty (#454).
+    if (!checkMonthlyBudget(k.id, 1).allowed) continue;
     return true;
   }
   return false;
+}
+
+/**
+ * Can ANY key serve this model right now? The same gates hasOtherUsableKey
+ * applies — scope (#657), per-key cooldown, and the provider/model rate and
+ * token windows — with no key excluded. /v1/models uses it to tell a `ready`
+ * model from an `exhausted` one (#1100), so the listing cannot claim a model
+ * the router would immediately skip.
+ */
+export function hasUsableKeyForModel(modelDbId: number): boolean {
+  // Key ids are AUTOINCREMENT and start at 1, so -1 excludes nothing.
+  return hasOtherUsableKey(modelDbId, -1);
 }
 
 /**
@@ -1319,6 +1880,52 @@ function getModelChainRow(db: Db, modelDbId: number): ChainRow | undefined {
 }
 
 /**
+ * Safety margin applied when ranking a model against an estimated request size.
+ * The estimate is a chars/4 heuristic that under-counts dense payloads (JSON,
+ * code, CJK) by up to ~2x; without any accounting for that gap such requests
+ * were routed to models whose real tokenizer count exceeded the window and the
+ * provider rejected them with a 400 mid-chain (kilo: "maximum context length is
+ * 262144 tokens" on requests estimated <=256000).
+ *
+ * The margin is a SOFT preference, not a hard filter (#956 review): /v1/models
+ * advertises the RAW window, so clients legitimately pack requests right up to
+ * it. Excluding margin-violating models outright would turn an upstream 400
+ * that the retry loop already classifies and handles (`context_too_large`)
+ * into a regression: "all models exhausted" with zero attempts. Callers
+ * therefore try margin-fitting candidates first and only fall back to raw
+ * advertised-window fits (see fitsContextWindowStrict) when nothing else can
+ * serve the request.
+ */
+export const CONTEXT_WINDOW_SAFETY_FACTOR = 1.25;
+
+/** True when `estimatedTokens` fits the RAW advertised window (null window =
+ * unknown, never filtered — same convention as the auto-router). This is the
+ * comparison /v1/models publishes and the soft-preference fallback tier.
+ * The operator's min-context-window floor applies here too: the fallback tier
+ * must not reintroduce a model the floor excluded from the main chain. */
+export function fitsContextWindowStrict(contextWindow: number | null | undefined, estimatedTokens: number): boolean {
+  if (!passesContextWindowFloor(contextWindow)) return false;
+  return contextWindow == null || estimatedTokens <= contextWindow;
+}
+
+/** True when `estimatedTokens` plausibly fits `contextWindow` WITH the safety
+ * margin. The chars/4 heuristic portion is scaled by the factor; an explicit
+ * output reserve derived from the client's max_tokens (`routingReserveTokens`)
+ * is already an exact count and is added UNSCALED (#956 review). Also enforces
+ * the operator's min-context-window floor (lib/min-context-window.ts): a model
+ * below the configured preset is excluded from every chain, while an unknown
+ * window (null) always passes. */
+export function fitsContextWindow(_platform: string, contextWindow: number | null | undefined, estimatedTokens: number, exactOutputReserve = 0): boolean {
+  if (!passesContextWindowFloor(contextWindow)) return false;
+  if (contextWindow == null) return true;
+  // Raw advertised comparison first — the margin can only shrink eligibility.
+  if (estimatedTokens > contextWindow) return false;
+  const reserve = Math.max(0, exactOutputReserve);
+  const heuristic = Math.max(0, estimatedTokens - reserve);
+  return heuristic * CONTEXT_WINDOW_SAFETY_FACTOR + reserve <= contextWindow;
+}
+
+/**
  * Route to ONE specific model, hard-pinned. Rotates across that model's keys
  * (cooldowns, quotas, decryption all honored) but NEVER substitutes a different
  * model — returns null if the pinned model can't serve right now. This is what
@@ -1330,9 +1937,29 @@ export function routePinnedModel(modelDbId: number, estimatedTokens = 1000, skip
   const db = getDb();
   const entry = getModelChainRow(db, modelDbId);
   if (!entry) return null;
-  if (entry.context_window != null && estimatedTokens > entry.context_window) return null;
-  if (entry.tpm_limit != null && estimatedTokens > entry.tpm_limit) return null;
+  // Strict comparison only (#956 review): a pinned slot has no substitute, so
+  // refusing on a margin violation would drop the slot outright where the
+  // pre-margin behavior was one dispatch attempt (a mid-chain context_too_large
+  // 400 is classified and retried downstream). Nothing is multiplied here —
+  // estimatedTokens already carries the exact capped output reserve (#470).
+  if (!rowFitsRequestSize(entry, estimatedTokens)) return null;
   return selectKeyForModel(entry, estimatedTokens, skipKeys);
+}
+
+function rowFitsRequestSize(entry: ChainRow, estimatedTokens: number): boolean {
+  if (!fitsContextWindowStrict(entry.context_window, estimatedTokens)) return false;
+  return entry.tpm_limit == null || estimatedTokens <= entry.tpm_limit;
+}
+
+/**
+ * Whether a pinned model's known context window and TPM ceiling can hold a
+ * request this size. Lets a caller tell "routePinnedModel returned null because
+ * the request is too big" (permanent for this request) from "no key is free
+ * right now" (transient). An unknown model is not a size problem.
+ */
+export function pinnedModelFitsRequestSize(modelDbId: number, estimatedTokens: number): boolean {
+  const entry = getModelChainRow(getDb(), modelDbId);
+  return !entry || rowFitsRequestSize(entry, estimatedTokens);
 }
 
 /**
@@ -1360,7 +1987,7 @@ export function resolveModelGroupCandidates(
   demotedDbIds?: ReadonlySet<number>,
 ): ChainRow[] {
   const db = getDb();
-  const strategy = getRoutingStrategy();
+  const strategy = effectiveRoutingStrategy();
   if (strategy !== 'priority') refreshStatsCache(db);
 
   const activeProfileId = getActiveProfileId(db);
@@ -1417,9 +2044,15 @@ export interface FusionCandidate {
  * so the panel's auto-pick draws from the highest-scored models first and the
  * fusion layer just needs to apply provider-diversity on top.
  */
-export function getOrderedFusionChain(estimatedTokens: number): FusionCandidate[] {
+export function getOrderedFusionChain(estimatedTokens: number, exactOutputReserve = 0): FusionCandidate[] {
   const db = getDb();
-  const strategy = getRoutingStrategy();
+  // effectiveRoutingStrategy, not getRoutingStrategy (#1354): under the
+  // 'decision' strategy the fusion panel must draw from the same per-request
+  // ordering the auto-router just used for the chat half of the request. The
+  // raw setting value scores every decision-strategy request as plain Balanced,
+  // so a request the decision model routed 'smartest' got its chat answer from
+  // the big model and its panel slots auto-picked from the Balanced order.
+  const strategy = effectiveRoutingStrategy();
   if (strategy !== 'priority') refreshStatsCache(db);
   const chain = getActiveChain(db).filter(e => e.enabled);
 
@@ -1450,10 +2083,20 @@ export function getOrderedFusionChain(estimatedTokens: number): FusionCandidate[
     const arr = keysByPlatform.get(k.platform);
     if (arr) arr.push(entry); else keysByPlatform.set(k.platform, [entry]);
   }
-  const servable = chain.filter(e => {
+  // Soft preference (#956 review): prefer models whose window holds the estimate
+  // WITH the safety margin; /v1/models still advertises the raw window, so if
+  // NOTHING survives that pass, re-run allowing raw advertised-window fits
+  // rather than handing back an empty chain — a request packed to the
+  // advertised window keeps its one attempt (the mid-chain context_too_large
+  // 400 is classified and retried downstream).
+  const passesContextGate = (e: ChainRow, allowMarginViolators: boolean) => {
     // A null context_window means "unknown", not "zero": same convention the
     // auto-router uses, so an unspecified window is never itself a reason to skip.
-    if (e.context_window != null && estimatedTokens > e.context_window) return false;
+    if (fitsContextWindow(e.platform, e.context_window, estimatedTokens, exactOutputReserve)) return true;
+    return allowMarginViolators && fitsContextWindowStrict(e.context_window, estimatedTokens);
+  };
+  const servableFilter = (allowMarginViolators: boolean) => chain.filter(e => {
+    if (!passesContextGate(e, allowMarginViolators)) return false;
     const keyIds = keysByPlatform.get(e.platform);
     if (!keyIds) return false;
     // Same endpoint-pool rule the router applies (#619).
@@ -1471,6 +2114,8 @@ export function getOrderedFusionChain(estimatedTokens: number): FusionCandidate[
       canUseProviderTokens(e.platform, kid, e.model_id, estimatedTokens),
     );
   });
+  let servable = servableFilter(false);
+  if (servable.length === 0) servable = servableFilter(true);
 
   // Deterministic (expected-score) ordering so the panel faithfully follows the
   // user's picked routing strategy instead of re-sampling a fresh draw each call.
@@ -1494,18 +2139,23 @@ export function getOrderedFusionChain(estimatedTokens: number): FusionCandidate[
  */
 export function resolveFusionCandidate(modelId: string): FusionCandidate | null {
   const db = getDb();
-  const row = db.prepare(`
+  const rows = db.prepare(`
     SELECT m.id as model_db_id, m.platform, m.model_id, m.display_name,
            m.size_label, m.supports_vision, m.supports_tools
     FROM models m
     WHERE m.model_id = ? AND m.enabled = 1
     ORDER BY m.intelligence_rank ASC, m.id ASC
-    LIMIT 1
-  `).get(modelId) as {
+  `).all(modelId) as {
     model_db_id: number; platform: string; model_id: string; display_name: string;
     size_label: string; supports_vision: number; supports_tools: number;
-  } | undefined;
-  if (row) {
+  }[];
+  if (rows.length > 0) {
+    // A logical model can have several enabled provider rows. Prefer one with
+    // an enabled, healthy/unknown key before falling back to the deterministic
+    // ranking. Without this check a duplicate alias can pin fusion to a
+    // keyless provider (for example a free relay) while a configured provider
+    // for the same model is available.
+    const row = rows.find(candidate => routableKeyIdsForModel(candidate.model_db_id).length > 0) ?? rows[0];
     return {
       modelDbId: row.model_db_id,
       platform: row.platform,
@@ -1524,7 +2174,11 @@ export function resolveFusionCandidate(modelId: string): FusionCandidate | null 
   if (isUnifyEnabled()) {
     const resolved = resolveRequestedIdForDispatch(modelId, getModelGroups());
     if (resolved && resolved.memberDbIds.length > 0) {
-      const top = resolveModelGroupCandidates(resolved.memberDbIds, resolved.demotedDbIds)[0];
+      const candidates = resolveModelGroupCandidates(resolved.memberDbIds, resolved.demotedDbIds);
+      // Bare unified aliases may resolve to a provider row that is enabled in
+      // the catalog but has no usable key. Select the first routable member so
+      // an explicit fusion panel does not waste a slot on that dead end.
+      const top = candidates.find(candidate => routableKeyIdsForModel(candidate.model_db_id).length > 0) ?? candidates[0];
       if (top) {
         return {
           modelDbId: top.model_db_id,
@@ -1541,15 +2195,47 @@ export function resolveFusionCandidate(modelId: string): FusionCandidate | null 
   return null;
 }
 
-export function routeRequest(estimatedTokens = 1000, skipKeys?: Set<string>, preferredModelDbId?: number, requireVision = false, requireTools = false, skipModels?: Set<number>, prefetchedChain?: ChainRow[], requireStructured = false, skipPlatforms?: Set<string>): RouteResult {
+/**
+ * Route a request to the best available model.
+ *
+ * Ordering depends on the configured strategy (see orderChain) — or on
+ * `strategyOverride`, when the request named an `auto:<axis>` alias. Everything
+ * downstream — key round-robin, cooldowns, token pre-checks, custom base_url
+ * resolution, vision filtering, sticky sessions — is strategy-independent.
+ *
+ * If preferredModelDbId is set, that model gets tried FIRST (sticky sessions).
+ * This prevents hallucination from model switching mid-conversation.
+ *
+ * @param estimatedTokens - estimated total tokens for rate limit check
+ * @param skipKeys - set of "platform:modelId:keyId" to skip (failed on this request)
+ * @param preferredModelDbId - try this model first (sticky session)
+ * @param requireVision - only consider models that accept image input (#118)
+ * @param requireTools - only consider models that emit structured tool_calls
+ * @param skipPlatforms - platforms ruled out for the rest of this request (#788)
+ * @param strategyOverride - score the chain under this preset instead of the
+ *   global one. Set by the `auto:<axis>` aliases (ResolvedChain.strategyOverride,
+ *   #1628); leave unset everywhere else.
+ */
+export function routeRequest(estimatedTokens = 1000, skipKeys?: Set<string>, preferredModelDbId?: number, requireVision = false, requireTools = false, skipModels?: Set<number>, prefetchedChain?: ChainRow[], requireStructured = false, skipPlatforms?: Set<string>, exactOutputReserve = 0, task?: 'code' | 'chat', strategyOverride?: PresetStrategy): RouteResult {
   const db = getDb();
 
-  const strategy = getRoutingStrategy();
+  const rawChain = prefetchedChain ?? getActiveChain(db);
+  // A chain may carry its own routing preset (profiles.routing_strategy, #1696).
+  // Precedence for THIS request: an `auto:<axis>` alias (#1628) first, then the
+  // chain's own preset, then whatever the request otherwise routes with (the
+  // operator's setting, or the preset the 'decision' model picked, #1354).
+  // Ranking still goes through orderChain, so the reliability floor and the
+  // rate-limit/failure penalties keep applying; only the base preset changes.
+  const chainPreset = rawChain.find(e => e.profile_strategy)?.profile_strategy;
+  const strategy = strategyOverride
+    ?? ((chainPreset && VALID_STRATEGIES.includes(chainPreset as RoutingStrategy))
+      ? (chainPreset as RoutingStrategy)
+      : effectiveRoutingStrategy());
   if (strategy !== 'priority') refreshStatsCache(db);
 
-  const chain = (prefetchedChain ?? getActiveChain(db)).filter(e => e.enabled);
+  const chain = rawChain.filter(e => e.enabled);
 
-  const sortedChain = orderChain(chain, strategy);
+  const sortedChain = orderChain(chain, strategy, true, task);
 
   // Exploration toggle (#685/#707 follow-up): when enabled, give a model with
   // no reliability/speed samples a guaranteed chance to be tried, so it stops
@@ -1563,7 +2249,11 @@ export function routeRequest(estimatedTokens = 1000, skipKeys?: Set<string>, pre
   // that can't serve the request ahead of capable ones would just get it
   // skipped a moment later (e.g. an image request must never randomly probe a
   // text-only model).
-  if (strategy !== 'priority' && getExploreEnabled() && Math.random() < EXPLORE_CHANCE) {
+  // While the gateway is in degraded mode (#904) exploration is skipped
+  // entirely: probing unmeasured models during a fleet-wide outage just burns
+  // retry budget on the same dead providers, and the scored order of known
+  // survivors is the only thing worth trying.
+  if (strategy !== 'priority' && getExploreEnabled() && !isDegraded() && Math.random() < EXPLORE_CHANCE) {
     // A model the operator zeroed out via MODEL_ROUTING_OVERRIDES never wins a
     // bandit draw, so it would stay under EXPLORE_MIN_SAMPLES forever and become
     // a perpetual probe target — the explicit ban outranks exploration.
@@ -1578,8 +2268,11 @@ export function routeRequest(estimatedTokens = 1000, skipKeys?: Set<string>, pre
       if (skipPlatforms?.has(e.platform)) return false;
       if (requireVision && !e.supports_vision) return false;
       if (requireTools && !e.supports_tools) return false;
+      // Never spend the exploration slot on a model that keeps rejecting tool
+      // requests (#1230); it stays reachable at the back of the main walk.
+      if (requireTools && isToolBenched(e.platform, e.model_id, e.endpoint_scope)) return false;
       if (requireStructured && platformDropsResponseFormat(e.platform)) return false;
-      if (e.context_window != null && estimatedTokens > e.context_window) return false;
+      if (!fitsContextWindow(e.platform, e.context_window, estimatedTokens, exactOutputReserve)) return false;
       if (e.tpm_limit != null && estimatedTokens > e.tpm_limit) return false;
       return true;
     });
@@ -1614,19 +2307,79 @@ export function routeRequest(estimatedTokens = 1000, skipKeys?: Set<string>, pre
         FROM models m
         WHERE m.id = ? AND m.enabled = 1
       `).get(preferredModelDbId) as ChainRow | undefined;
-      
-      if (pinnedRow) {
+
+      // A model retired upstream (#634: 410 end-of-life) must not be re-added
+      // by a client pin — the row stays `models.enabled = 1` by design, but the
+      // chain tables are off and the provider answers 410 on every call. An
+      // explicit pin bypasses both chain tables, so skip the injection and let
+      // the request fall through to the rest of the chain (or the normal
+      // exhaustion error when nothing is left). A user tombstone still pins:
+      // that deletion is dashboard-managed, and the user asking by name is
+      // newer intent than their own earlier delete.
+      const retiredUpstream = pinnedRow
+        && getCatalogModelTombstone(db, 'chat', pinnedRow.platform, pinnedRow.model_id)?.source === 'upstream_eol';
+
+      if (pinnedRow && !retiredUpstream) {
         sortedChain.unshift(pinnedRow);
       }
     }
   }
+
+  // Drop models whose platform has NO enabled+healthy key before the walk. Such
+  // a row can never produce a route (selectKeyForModel's first query returns
+  // empty for it), so walking it is pure overhead on every request, and its diag
+  // line pads the exhaustion summary with a constant that has nothing to do with
+  // why THIS request failed. On the clean tier that was 14 of 36 rows, reported
+  // as "37 routes checked" when only 22 were ever candidates.
+  //
+  // An explicit pin is exempt: the client named that model, so it still gets
+  // walked and still reports "no enabled+healthy key for platform" against its
+  // own label rather than vanishing into an aggregate.
+  const keyCounts = usableKeyCountsByPlatform(db);
+  const isRoutable = (e: ChainRow) =>
+    e.model_db_id === preferredModelDbId || (keyCounts.get(e.platform) ?? 0) > 0;
+  const routableChain = sortedChain.filter(isRoutable);
+  const keylessSkipped = sortedChain.length - routableChain.length;
+  // One aggregate line, not one per model: the platforms stay visible to anyone
+  // reading RouteError.diagnostics (and keep routingExhaustionBody classifying a
+  // fully-unconfigured pool as 503 config, not a 429 rate limit), without N
+  // near-identical rows drowning the request's real reasons.
+  const keylessLine = keylessSkipped > 0
+    ? `${keylessSkipped} model(s) skipped: no enabled+healthy key for platform (${
+        [...new Set(sortedChain.filter(e => !isRoutable(e)).map(e => e.platform))].sort().join(', ')
+      })`
+    : null;
 
   // Per-model disposition, attached to the exhaustion error when the loop falls
   // through with no route — the only record of WHY the pool was empty on the
   // synchronous "all exhausted" path (nothing downstream logs it). See issue _1.
   const diag: string[] = [];
 
-  for (const entry of sortedChain) {
+  // Margin as a SOFT preference (#956 review): /v1/models advertises the raw
+  // window, so clients legitimately pack requests right up to it — excluding
+  // those models outright turned an already-handled upstream 400 into "all
+  // models exhausted" with zero attempts. Keep the operator's order intact but
+  // sweep margin-fitting models first; ones that only fit the advertised window
+  // stay eligible behind them. Worst case is one classified context_too_large
+  // hop instead of no route at all.
+  //
+  // Same soft treatment for models that keep answering tool requests with a 400
+  // (#1230, lib/tool-capability.ts): on a tool request they go to the very back
+  // instead of being excluded, so the worst case is the old order, never an
+  // empty pool. An explicit pin keeps its place: the client named that model.
+  const servingChain: ChainRow[] = [];
+  const marginDeferred: ChainRow[] = [];
+  const toolDeferred: ChainRow[] = [];
+  for (const e of routableChain) {
+    if (requireTools && e.model_db_id !== preferredModelDbId && isToolBenched(e.platform, e.model_id, e.endpoint_scope)) {
+      toolDeferred.push(e);
+      continue;
+    }
+    (fitsContextWindow(e.platform, e.context_window, estimatedTokens, exactOutputReserve) ? servingChain : marginDeferred).push(e);
+  }
+  servingChain.push(...marginDeferred, ...toolDeferred);
+
+  for (const entry of servingChain) {
     const label = `${entry.platform}/${entry.model_id}`;
     // Models the caller has ruled out for this request — e.g. a 404
     // "model removed upstream" already seen this request: trying the same
@@ -1660,18 +2413,26 @@ export function routeRequest(estimatedTokens = 1000, skipKeys?: Set<string>, pre
     // it are caught by the non-stream JSON enforcement downstream.
     if (requireStructured && platformDropsResponseFormat(entry.platform)) { diag.push(`${label}: platform drops response_format`); continue; }
 
-    // Context-aware routing: skip a model whose context window can't hold the
-    // request, so a large prompt never selects a small-context model and burns
-    // a failover hop on a 413 "request too large" (#167). Only enforced when we
-    // know the model's window; estimatedTokens is the INPUT estimate plus a
-    // CAPPED output reserve (routingReserveTokens, #470), so a huge client-set
-    // max_tokens no longer excludes the model — the input must fit, not
-    // input+full max_tokens. A 413 that slips through is still retryable
-    // downstream, and the failed model is put on cooldown — so this is a
-    // fast-path, not the only guard. If every model is too small, the loop falls
-    // through and the caller gets the normal "all models exhausted" error rather
-    // than a wasted sweep.
-    if (entry.context_window != null && estimatedTokens > entry.context_window) { diag.push(`${label}: context ${entry.context_window} < estimated ${estimatedTokens}`); continue; }
+    // Context-aware routing fast path (#167): skip a model whose RAW advertised
+    // window cannot hold the request — a dispatch there is a guaranteed 413.
+    // Margin-violating-but-raw-fitting models are NOT skipped (soft preference,
+    // #956 review): they were merely deferred to the back of the sweep above.
+    // estimatedTokens is the INPUT estimate plus a CAPPED output reserve
+    // (routingReserveTokens, #470), so a huge client-set max_tokens no longer
+    // excludes the model — the input must fit, not input+full max_tokens. A 413
+    // that slips through is still retryable downstream, and the failed model is
+    // put on cooldown — so this is a fast-path, not the only guard. If every
+    // model is too small, the loop falls through and the caller gets the normal
+    // "all models exhausted" error rather than a wasted sweep.
+    if (!fitsContextWindowStrict(entry.context_window, estimatedTokens)) {
+      // Keep the `< estimated` substring — summarizeExhaustion buckets prompt
+      // overflow off it. Emit the EFFECTIVE number so the line doesn't read as
+      // false (#956 review): e.g. `context 131072 < estimated 106000 x1.25 = 132500`.
+      const reserve = Math.max(0, exactOutputReserve);
+      const requiredWithMargin = Math.ceil(Math.max(0, estimatedTokens - reserve) * CONTEXT_WINDOW_SAFETY_FACTOR + reserve);
+      diag.push(`${label}: context ${entry.context_window} < estimated ${estimatedTokens} x${CONTEXT_WINDOW_SAFETY_FACTOR} = ${requiredWithMargin}`);
+      continue;
+    }
 
     // Same guard for a model with a small per-minute token budget: a request
     // whose input alone exceeds tpm_limit can never fit one minute of quota and
@@ -1688,7 +2449,13 @@ export function routeRequest(estimatedTokens = 1000, skipKeys?: Set<string>, pre
     if (route) return route;
   }
 
-  throw new RouteError(summarizeExhaustion(diag, getSoonestCooldownExpiry()), 429, diag);
+  // The aggregate keyless line rides in diagnostics but NOT in the summary's
+  // route count: those models were never candidates for this request.
+  throw new RouteError(
+    summarizeExhaustion(diag, getSoonestCooldownExpiry(), Date.now(), keylessSkipped),
+    429,
+    keylessLine ? [...diag, keylessLine] : diag,
+  );
 }
 
 /**
@@ -1711,12 +2478,33 @@ export interface RoutingScore {
   totalRequests: number; // decay-weighted observations
 }
 
-export function getRoutingScores(): { strategy: RoutingStrategy; weights: RoutingWeights | null; customWeights: RoutingWeights; exploreEnabled: boolean; scores: RoutingScore[] } {
+export function getRoutingScores(): { strategy: RoutingStrategy; keySelectionStrategy: KeySelectionStrategy; weights: RoutingWeights | null; customWeights: RoutingWeights; exploreEnabled: boolean; peakAdjusted: boolean; peakHours: PeakHoursConfig; scores: RoutingScore[] } {
   const db = getDb();
   const strategy = getRoutingStrategy();
   refreshStatsCache(db);
 
-  const chain = getActiveChain(db);
+  // Score the whole enabled catalog, not just the active chain (#1047). Since
+  // #1023 the dashboard table lists every catalog row through the chain, and
+  // merging it against chain-only scores left every not-yet-opted-in row with
+  // blank reliability/speed — which read as "each new chain starts from
+  // scratch" even though the underlying per-model stats are global. Rows the
+  // chain names keep its enabled flag; the rest score as disabled. Display
+  // only: routeRequest still walks getActiveChain.
+  const profileId = getActiveProfileId(db);
+  const chain = db.prepare(`
+    SELECT m.id AS model_db_id, COALESCE(c.priority, 0) AS priority, COALESCE(c.enabled, 0) AS enabled,
+           m.platform, m.model_id, m.display_name, m.intelligence_rank,
+           m.size_label, m.monthly_token_budget,
+           m.rpm_limit, m.rpd_limit, m.tpm_limit, m.tpd_limit, m.supports_vision,
+           m.supports_tools, m.context_window, m.key_id, m.endpoint_scope
+    FROM models m
+    LEFT JOIN ${profileId != null
+      ? '(SELECT model_db_id, priority, enabled FROM profile_models WHERE profile_id = ?) c'
+      : '(SELECT model_db_id, priority, enabled FROM fallback_config) c'}
+      ON c.model_db_id = m.id
+    WHERE m.enabled = 1
+    ORDER BY c.priority ASC
+  `).all(...(profileId != null ? [profileId] : [])) as ChainRow[];
 
   // For display we score under 'balanced' weights when in priority mode, so the
   // table still shows a meaningful ranking even with the bandit turned off.
@@ -1725,9 +2513,10 @@ export function getRoutingScores(): { strategy: RoutingStrategy; weights: Routin
   const intelMin = composites.length ? Math.min(...composites) : 0;
   const intelMax = composites.length ? Math.max(...composites) : 0;
   const keyCounts = usableKeyCountsByPlatform(db);
+  const headroomCfg = getHeadroomThresholds();
 
   const scores: RoutingScore[] = chain.map(entry => {
-    const scored = scoreChainEntry(entry, weights, intelMin, intelMax, false, keyCounts);
+    const scored = scoreChainEntry(entry, weights, intelMin, intelMax, false, keyCounts, headroomCfg);
     const stats = statsCache?.get(modelStatsKey(entry.platform, entry.model_id, entry.endpoint_scope));
     return {
       modelDbId: entry.model_db_id,
@@ -1751,8 +2540,22 @@ export function getRoutingScores(): { strategy: RoutingStrategy; weights: Routin
   // mode and the active preset otherwise.
   // exploreEnabled must ride along here too: the dashboard checkbox renders
   // from GET /routing, so omitting it would make the toggle look permanently
-  // off (and impossible to turn off) after a refetch.
-  return { strategy, weights: weightsFor(strategy), customWeights: getCustomWeights(), exploreEnabled: getExploreEnabled(), scores };
+  // off (and impossible to turn off) after a refetch. Same for the key
+  // selection picker (#919).
+  // peakAdjusted tells the dashboard whether the weight summary it is about to
+  // render is the raw preset or a peak-hours variant of it (#760) — without it
+  // the numbers would change under the operator with nothing to explain why.
+  const active = weightsWithPeak(strategy);
+  return {
+    strategy,
+    keySelectionStrategy: getKeySelectionStrategy(),
+    weights: active.weights,
+    customWeights: getCustomWeights(),
+    exploreEnabled: getExploreEnabled(),
+    peakAdjusted: active.adjusted,
+    peakHours: getPeakHoursConfig(),
+    scores,
+  };
 }
 
 /**

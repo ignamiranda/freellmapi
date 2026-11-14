@@ -3,10 +3,62 @@ import type { BaseProvider } from './base.js';
 import { GoogleProvider } from './google.js';
 import { OpenAICompatProvider } from './openai-compat.js';
 import { CohereProvider } from './cohere.js';
+import { TavilyProvider } from './tavily.js';
+import { ExaProvider } from './exa.js';
+import { FirecrawlProvider } from './firecrawl.js';
+import { LinkupProvider } from './linkup.js';
+import { ParallelProvider } from './parallel.js';
+import { KeenableProvider } from './keenable.js';
+import { OutcrawlProvider } from './outcrawl.js';
+import { KeylessDecisionProvider } from './decision-only.js';
 import { CloudflareProvider } from './cloudflare.js';
 import { AIHordeProvider } from './aihorde.js';
 import { ModelScopeProvider } from './modelscope.js';
 import { PollinationsProvider } from './pollinations.js';
+import { ZhipuProvider } from './zhipu.js';
+import { SailProvider } from './sail.js';
+import { AclideProvider } from './aclide.js';
+import { SpekaProvider } from './speka.js';
+import { KenariProvider } from './kenari.js';
+import { KiosAPIProvider } from './kiosapi.js';
+import { TyphoonProvider } from './typhoon.js';
+import { PlugskyProvider } from './plugsky.js';
+import { InferbaseProvider } from './inferbase.js';
+import { SimpleLLMProvider } from './simplellm.js';
+import { LlmtrProvider } from './llmtr.js';
+import { GizmoProvider } from './gizmo.js';
+import { BlockRunProvider } from './blockrun.js';
+import { MoondreamProvider } from './moondream.js';
+import { JamaiProvider } from './jamai.js';
+import { NabhProvider } from './nabh.js';
+import { ZroProvider } from './zro.js';
+import { NovaiProvider } from './novai.js';
+import { FreeInferenceProvider } from './freeinference.js';
+import { FreeModelProvider } from './freemodel.js';
+import { ElectronHubProvider } from './electronhub.js';
+import { ExperientialProvider } from './experiential.js';
+import { Router9Provider } from './router9.js';
+import { SeptorProvider } from './septor.js';
+import { ClodProvider } from './clod.js';
+import { SpeechifyProvider } from './speechify.js';
+import { VarosityProvider } from './varosity.js';
+import { RimeProvider } from './rime.js';
+import { TypecastProvider, CartesiaProvider } from './voice-gateways.js';
+import { SilvrProvider } from './silvr.js';
+import { FreeTtsProvider } from './freetts.js';
+import { FreeAiProvider } from './freeai.js';
+import { BlazeProvider } from './blaze.js';
+import { LucidityProvider } from './lucidity.js';
+import { AirforceProvider } from './airforce.js';
+import { DreamPromptingProvider } from './dreamprompting.js';
+import { WaterfallProvider } from './waterfall.js';
+import { LogfareProvider } from './logfare.js';
+import { BeatApiProvider } from './beatapi.js';
+import { ApinexProvider } from './apinex.js';
+import { OnomeoProvider } from './onomeo.js';
+import { IteraComputeProvider } from './iteracompute.js';
+import { SerpSearchProvider } from './serpsearch.js';
+import { BraveProvider } from './brave.js';
 
 const providers = new Map<Platform, BaseProvider>();
 
@@ -18,6 +70,8 @@ function register(provider: BaseProvider) {
 // cold start; the default 15s false-flags them as broken. 60s covers the
 // bulk; per-call overrides via CompletionOptions.timeoutMs still win.
 register(new GoogleProvider({ timeoutMs: 60_000 }));
+register(new KeylessDecisionProvider('halx', 'HAL-X'));
+register(new KeylessDecisionProvider('aisense', 'AI SENSE'));
 
 // Groq - OpenAI-compatible
 register(new OpenAICompatProvider({
@@ -31,6 +85,76 @@ register(new OpenAICompatProvider({
   platform: 'cerebras',
   name: 'Cerebras',
   baseUrl: 'https://api.cerebras.ai/v1',
+}));
+
+// Sail Research — its stable API is /v1/responses and all calls are submitted
+// as background jobs, then polled. The dedicated adapter translates terminal
+// Responses objects back to Chat Completions and handles flex-only models.
+// Sail grants $5 in free credits every month when a payment method is attached;
+// usage beyond that grant is pay-as-you-go. Live-tested 2026-09-01. Model rows
+// stay in Oracle so the existing Premium-now / Free-after-30-days gate applies.
+register(new SailProvider());
+register(new AclideProvider());
+register(new SpekaProvider());
+register(new KenariProvider());
+register(new KiosAPIProvider());
+register(new TyphoonProvider());
+register(new PlugskyProvider());
+register(new InferbaseProvider());
+register(new SimpleLLMProvider());
+register(new LlmtrProvider());
+register(new GizmoProvider());
+register(new BlockRunProvider());
+register(new MoondreamProvider());
+register(new JamaiProvider());
+register(new NabhProvider());
+register(new ZroProvider());
+register(new NovaiProvider());
+register(new FreeInferenceProvider());
+register(new FreeModelProvider());
+register(new BeatApiProvider());
+register(new ApinexProvider());
+register(new OnomeoProvider());
+// IteraCompute (#1649): free OpenAI-compatible gateway, one account-wide
+// monthly token allowance; no free credential probe (see adapter docs).
+register(new IteraComputeProvider());
+register(new SerpSearchProvider());
+register(new BraveProvider());
+
+// Free-plan grants are shared wallets, not free credits per model. Eligibility
+// and tested model rows belong in Oracle, never in bundled DB migrations.
+register(new ElectronHubProvider());
+register(new ExperientialProvider());
+// Router9 has shared monthly credits; Septor's zero-price models share daily
+// quota (its signup credit is one-time). Model rows live only in Oracle so
+// the existing Premium-now / Free-after-30-days gate remains authoritative.
+register(new Router9Provider());
+register(new SeptorProvider());
+register(new ClodProvider());
+register(new SpeechifyProvider());
+register(new VarosityProvider());
+register(new RimeProvider());
+register(new TypecastProvider());
+register(new CartesiaProvider());
+register(new SilvrProvider());
+register(new FreeTtsProvider());
+register(new FreeAiProvider());
+register(new BlazeProvider());
+// Five more OpenAI-compatible gateways. Each pins the response model to the
+// requested route (502 on substitution); rows stay in the hosted catalog.
+register(new LucidityProvider());
+register(new AirforceProvider());
+register(new DreamPromptingProvider());
+register(new WaterfallProvider());
+register(new LogfareProvider());
+
+// B.AI — OpenAI-compatible gateway. Provider support is first-class, but the
+// only free catalog row currently published is a limited-time 0-credit promo;
+// keep commercial eligibility in the hosted catalog rather than seeding it.
+register(new OpenAICompatProvider({
+  platform: 'bai',
+  name: 'B.AI',
+  baseUrl: 'https://api.b.ai/v1',
 }));
 
 // AnyAPI - OpenAI-compatible gateway (anyapi.ai). Free tier (checked against
@@ -51,6 +175,35 @@ register(new OpenAICompatProvider({
   platform: 'anyapi',
   name: 'AnyAPI',
   baseUrl: 'https://api.anyapi.ai/v1',
+}));
+
+// PowerTokens — OpenAI-compatible gateway (https://api.powertokens.ai/v1).
+// Free model glm-4.7-flash: $0 / 1M in + out (0 Credits) on the Models UI
+// (contributor-verified 2026-10-22). Re-tested 2026-11-10 with an unrestricted
+// key: authenticated GET /v1/models lists it (84 ids), non-streaming chat 200
+// in ~2.6s, streaming SSE 200 in ~3.6s. Upstream returns 429 code 1305
+// ("temporarily overloaded") under load; the router's normal 429 cooldown
+// handles it. Keys can be restricted per model in the PowerTokens dashboard,
+// which surfaces as 403 token_model_forbidden. RPM/RPD/TPD unpublished, so the
+// row lives only in the hosted catalog (premium now, free after 30 days), the
+// same pattern as anyapi/bai. Default 60s timeout is enough.
+register(new OpenAICompatProvider({
+  platform: 'powertokens',
+  name: 'PowerTokens',
+  baseUrl: 'https://api.powertokens.ai/v1',
+}));
+
+// AMD Radeon Cloud TokenFactory — the shared Model API is OpenAI-compatible
+// and its current public roster is free without consuming GPU-instance
+// credits. Public models are experimental and may rotate, so their ids remain
+// in the hosted catalog rather than migrations. Both current models reject
+// parallel tool calls; long reasoning requests may run for up to ten minutes.
+register(new OpenAICompatProvider({
+  platform: 'radeon',
+  name: 'AMD Radeon Cloud',
+  baseUrl: 'https://developer.amd.com.cn/radeon/api/v1',
+  forceSingleToolCall: true,
+  timeoutMs: 600_000,
 }));
 
 // SambaNova was dropped in V23 (June 2026): the free tier is permanently gone.
@@ -90,36 +243,54 @@ register(new OpenAICompatProvider({
     'HTTP-Referer': 'http://localhost:3001',
     'X-Title': 'FreeLLMAPI',
   },
+  // #1403: OpenRouter reports the key's real credit balance and hard limit on
+  // its key-info endpoint (outside /api/v1). limit/remaining are USD amounts
+  // when set; null means the key is on the free tier with no credit cap, so
+  // the probe records whatever pair the endpoint actually fills.
+  quotaProbe: {
+    url: 'https://openrouter.ai/api/v1/key',
+    metric: 'credits',
+    limitFields: ['limit'],
+    remainingFields: ['limit_remaining'],
+    notes: 'openrouter key-info: USD credit (limit/limit_remaining)',
+  },
 }));
 
-// GitHub Models — OpenAI-compatible. Catalog uses `<publisher>/<model>` ids
-// (e.g. `openai/gpt-4.1`); the old Azure endpoint rejects that prefix with
-// "Unknown model", so route to the current models.github.ai endpoint.
-register(new OpenAICompatProvider({
-  platform: 'github',
-  name: 'GitHub Models',
-  baseUrl: 'https://models.github.ai/inference',
-}));
+// GitHub Models was retired upstream on 30 July 2026 (#549): models.github.ai
+// now answers every request with 200 "OK" in plain text, so a registered
+// adapter only produced fake-healthy keys and broken streams (#1557). The
+// provider is gone; migration 20261017_000002 removes leftover rows.
 
 // Cohere - OpenAI-compatible via Cohere compatibility endpoint
 register(new CohereProvider());
+// Web search APIs (#1174). They serve /v1/search and the agents' web_search
+// tools, never chat (see providers/search-only.ts); they are registered so
+// their keys can be added and health-checked like every platform.
+register(new TavilyProvider());
+register(new ExaProvider());
+register(new FirecrawlProvider());
+register(new LinkupProvider());
+// Keyless: anonymous Search MCP by default, REST API with a real key.
+register(new ParallelProvider());
+// Keyless: public endpoint by default, the keyed endpoint with a real key.
+register(new KeenableProvider());
+register(new OutcrawlProvider());
 
 // Cloudflare Workers AI - OpenAI-compatible endpoint (key = "account_id:token")
 register(new CloudflareProvider());
 
-// Zhipu (Z.ai / bigmodel.cn) - OpenAI-compatible
+// Zhipu (Z.ai / bigmodel.cn) - OpenAI-compatible. ZhipuProvider is stock
+// openai-compat chat routing plus console autodetect: the domestic
+// open.bigmodel.cn host stays the default, and a key it rejects is re-probed
+// against the global api.z.ai host during validation instead of being written
+// off as invalid (the two consoles don't share a key namespace).
 //
 // glm-4.7-flash is a hidden-reasoning model: it burns through a long
 // reasoning_content before the first answer byte (live-probed 41s TTFB on a
 // one-word completion, 2026-07-11), and Zhipu buffers that phase even when
 // streaming — so the default 15s timeout aborted every attempt. 60s covers
 // the observed worst case with headroom.
-register(new OpenAICompatProvider({
-  platform: 'zhipu',
-  name: 'Zhipu AI',
-  baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
-  timeoutMs: 60_000,
-}));
+register(new ZhipuProvider({ timeoutMs: 60_000 }));
 
 // Hugging Face Inference Providers router — re-added in V13. The V4 removal
 // reason ("tool-call format issues") was the legacy serverless route that
@@ -194,6 +365,11 @@ register(new OpenAICompatProvider({
 // (no card required — billing only applies to paid models). The free roster is
 // trial-only and prompts/outputs may be used to improve the models, so we seed
 // just the docs-confirmed free IDs (migrateModelsV18) with conservative limits.
+// Since 2026-09 the free roster is locked to the OpenCode client (#1249): every
+// free model answers 403 FreeTierError "OpenCode's free tier can only be used
+// from within OpenCode" on a valid key, and sending the OpenCode client headers
+// (#1204, reverted) does not change that. The catalog disables the free rows;
+// the provider stays registered for keys on OpenCode's paid models.
 register(new OpenAICompatProvider({
   platform: 'opencode',
   name: 'OpenCode Zen',
@@ -240,9 +416,12 @@ register(new OpenAICompatProvider({
 // $0.0, please pay with fiat or send tao". The "free" tier requires a
 // non-zero balance, which conflicts with the project's no-card criterion.
 
-// Reka — OpenAI-compatible (api.reka.ai/v1). Live-probed 2026-06-17: free via a
-// recurring monthly credit grant (no card; key from platform.reka.ai), billed
-// calls succeed with no 402. The OpenAI-compatible /v1/models lists two models:
+// Reka — OpenAI-compatible (api.reka.ai/v1). No longer free for new accounts
+// (#1202): Reka's FAQ now requires prepaid credits and a $0 balance answers
+// P001 Insufficient Balance. Accounts that still hold credit keep working
+// (both models answered 200 on 2026-09-17), so the provider stays registered;
+// the old `reka-flash` id 404s and is disabled in the catalog.
+// The OpenAI-compatible /v1/models lists two models:
 // reka-flash-3 (text reasoning) and reka-edge-2603 (natively multimodal —
 // accepts image/video input). Balance is dashboard-only (no credits API).
 // Catalog rows live in the catalog (premium → age into free); they are NOT
@@ -262,6 +441,18 @@ register(new OpenAICompatProvider({
   platform: 'siliconflow',
   name: 'SiliconFlow',
   baseUrl: 'https://api.siliconflow.com/v1',
+  // #1403: SiliconFlow reports the account's credit balance on
+  // GET /v1/user/info (data.balance = gift credit, data.totalBalance = gift +
+  // charge; values arrive as numeric strings in CNY). There is no limit field,
+  // so the probe records remaining only — a real number beats parseBudget's 0
+  // for this pool.
+  quotaProbe: {
+    url: 'https://api.siliconflow.com/v1/user/info',
+    metric: 'credits',
+    limitFields: [],
+    remainingFields: ['totalBalance', 'balance'],
+    notes: 'siliconflow user-info: CNY credit balance (totalBalance)',
+  },
 }));
 
 // Routeway — OpenAI-compatible aggregator (api.routeway.ai/v1). Free models
@@ -354,9 +545,64 @@ register(new OpenAICompatProvider({
   baseUrl: 'https://api.sea-lion.ai/v1',
 }));
 
+// OrcaRouter — OpenAI-compatible aggregator (api.orcarouter.ai/v1). Free key
+// from orcarouter.ai (no card, `sk-orca-` prefix). Recurring rate-limited free
+// aliases at $0 (`*-free` ids plus the `orcarouter/free` auto route); limits
+// are intentionally unpublished (429 on cap) and free routes never fall back
+// to paid models, so a 429 is a clean quota signal, not a wallet risk.
+// Live-verified 2026-08-15. Catalog rows live in the Oracle catalog (premium
+// now, free after the 30-day model-age gate).
+register(new OpenAICompatProvider({
+  platform: 'orcarouter',
+  name: 'OrcaRouter',
+  baseUrl: 'https://api.orcarouter.ai/v1',
+}));
+
+// UnoRouter (unorouter.com) — OpenAI-compatible aggregator. The web app is a
+// Next.js site at unorouter.com (which redirects /v1/* to the marketing app,
+// NOT the API); the real API is api.unorouter.com/v1. Free key from
+// unorouter.com (no card); free models carry a `:free` suffix and a per-minute
+// rate limit (429 on cap — "1 request(s) every 1 min per account on <model>").
+// Live-probed 2026-08-23: GET /v1/models is public (200 with no key) but
+// answers 401 "Invalid token" to a wrong key, and chat/completions is 401
+// without a key — so the default /v1/models key validation (which sends the
+// key) is a real check; no validateUrl override needed. A burst of parallel
+// requests trips an account-wide 429 on every :free model for several
+// minutes, which is why provider-quota pools the platform as one allowance.
+// Catalog rows live in the hosted catalog (premium now, free after the 30-day
+// model-age gate).
+register(new OpenAICompatProvider({
+  platform: 'unorouter',
+  name: 'UnoRouter',
+  baseUrl: 'https://api.unorouter.com/v1',
+}));
+
+// xKiro (xkiro.com) — OpenAI-compatible gateway at api.xkiro.com/v1 (the
+// apex serves the same API today, but the docs name api.). Free key from
+// xkiro.com (no card). Live-probed 2026-08-23 with a free-plan key: /v1/usage
+// reports free_tokens limit_per_day=5,000,000; paid models answer an instant
+// 403 "premium model"/"requires a paid account", free ones (Mistral, MiniMax,
+// DeepSeek families) answer normally, Qwen was 503 upstream.
+// GET /v1/models answers 200 with NO key (public
+// catalog), so the default /v1/models key validation would be a false
+// positive — validateUrl points at /v1/usage instead, which 401s on a missing
+// or invalid ClientApiKey ("Invalid or disabled ClientApiKey"). Accepts
+// Authorization: Bearer or x-api-key. Catalog rows live in the hosted catalog
+// (premium now, free after the 30-day model-age gate); the ids in #947 are
+// unverified against a live account and are candidates for catalog authoring,
+// where a bad id is caught by the health check instead of shipped as a default.
+register(new OpenAICompatProvider({
+  platform: 'xkiro',
+  name: 'xKiro',
+  baseUrl: 'https://api.xkiro.com/v1',
+  validateUrl: 'https://api.xkiro.com/v1/usage',
+}));
+
 // ModelScope (魔搭社区, Alibaba) — OpenAI-compatible inference API
-// (api-inference.modelscope.cn/v1, Bearer auth). Free tier: 2000 requests/day
-// account-wide. Token from modelscope.cn/my/myaccesstoken, BUT calls only work
+// (api-inference.modelscope.cn/v1, Bearer auth). Free tier moved to magic-grain
+// (魔粒) metering in 2026-08: ~250 魔粒/day account-wide at ~2 魔粒 per request
+// (observed 2026-08-14) ≈ 125 requests/day. Token from
+// modelscope.cn/my/myaccesstoken, BUT calls only work
 // after binding the ModelScope account to an Alibaba Cloud CHINA-site (cn)
 // account with Chinese real-name verification — unbound tokens 401 on every
 // call ("please bind your alibaba cloud account before use"). Dedicated
@@ -372,6 +618,46 @@ register(new OpenAICompatProvider({
 // retired ids out of the catalog instead; the quota-header path in
 // provider-quota.ts keys on response headers, never on that message text.
 register(new ModelScopeProvider());
+
+// ── Chinese domestic providers (#922/#923/#924) ─────────────────────────────
+// Plain OpenAI-compatible Bearer endpoints, so no dedicated provider class is
+// needed. Every one of these requires Chinese real-name verification on the
+// cloud account before a key serves traffic (LongCat aside — it takes an email
+// signup from outside mainland China). Catalog rows live in the hosted catalog,
+// never in a migration, so a free user cannot pick them up from a binary
+// upgrade ahead of the premium window.
+
+// Baidu Qianfan (百度千帆). ERNIE-Speed / ERNIE-Lite / ERNIE-Tiny are free via
+// pay-as-you-go billing, bounded by rate limits rather than a token balance.
+register(new OpenAICompatProvider({
+  platform: 'qianfan',
+  name: 'Baidu Qianfan',
+  baseUrl: 'https://qianfan.baidubce.com/v2',
+}));
+
+// Volcengine Ark (火山方舟, ByteDance). Doubao models on a recurring daily
+// per-model free reward quota (2M tokens/day/model for individual developers).
+register(new OpenAICompatProvider({
+  platform: 'volcengine',
+  name: 'Volcengine Ark',
+  baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
+}));
+
+// LongCat (Meituan / 美团). Daily free quota; the platform also speaks the
+// Anthropic wire format at /anthropic, which we do not use here.
+register(new OpenAICompatProvider({
+  platform: 'longcat',
+  name: 'LongCat',
+  baseUrl: 'https://api.longcat.chat/openai/v1',
+}));
+
+// iFlytek Spark (讯飞星火). Auth is the console APIPassword as a Bearer token;
+// the Lite model is the free one.
+register(new OpenAICompatProvider({
+  platform: 'xfyun',
+  name: 'iFlytek Spark',
+  baseUrl: 'https://spark-api-open.xf-yun.com/v1',
+}));
 
 // AI Horde — free, community-powered inference (volunteer workers) via an
 // OpenAI-compatible proxy. Dedicated AIHordeProvider (not OpenAICompatProvider)

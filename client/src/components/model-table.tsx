@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { useRef, useState, type ReactNode } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useSortable } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
@@ -11,10 +11,13 @@ import {
   formatContext,
   groupMaxContext,
   groupQuotaBadge,
+  isGroupDepleted,
   memberEndpointTitle,
   memberProviderLabel,
   providerLabel,
+  tightestRateLimit,
   type ModelGroupRow,
+  type RateLimitUsageRow,
   type Row,
 } from '@/lib/routing'
 
@@ -60,11 +63,14 @@ function rangeOf(values: (number | undefined)[]): { min: number; max: number } |
   return { min: Math.min(...nums), max: Math.max(...nums) }
 }
 
-// A group's axis as a min–max band across its providers, collapsing to the
-// plain single-value bar when the providers agree (or there is only one).
-// Groups show the true spread instead of silently promoting the best member's
-// number to the whole group (#580).
-function AxisRangeBar({ values, color }: { values: (number | undefined)[]; color: string }) {
+// A group's axis across its providers, collapsing to the plain single-value bar
+// when the providers agree (or there is only one). Groups show the true spread
+// instead of silently promoting the best member's number to the whole group
+// (#580). Drawn as a solid fill up to the weakest provider plus a faded
+// stretch up to the strongest, so it lines up with the filled single-provider
+// bars around it: a band floating mid-track (or a 4% sliver for a narrow
+// spread) read as a broken bar.
+export function AxisRangeBar({ values, color }: { values: (number | undefined)[]; color: string }) {
   const range = rangeOf(values)
   if (range === null) return <AxisBar value={undefined} color={color} />
   const lo = Math.round(range.min * 100)
@@ -74,8 +80,14 @@ function AxisRangeBar({ values, color }: { values: (number | undefined)[]; color
     <div className="flex items-center gap-1.5">
       <div className="relative h-1.5 w-12 rounded-full bg-muted overflow-hidden">
         <div
-          className="absolute inset-y-0 rounded-full"
-          style={{ left: `${lo}%`, width: `${Math.max(4, hi - lo)}%`, backgroundColor: color }}
+          data-part="spread"
+          className="absolute inset-y-0 left-0 rounded-full opacity-35"
+          style={{ width: `${hi}%`, backgroundColor: color }}
+        />
+        <div
+          data-part="floor"
+          className="absolute inset-y-0 left-0 rounded-full"
+          style={{ width: `${lo}%`, backgroundColor: color }}
         />
       </div>
       <span className="font-mono text-[11px] text-muted-foreground tabular-nums min-w-7 text-right whitespace-nowrap">
@@ -121,6 +133,28 @@ export function ModelTableHead() {
 }
 
 // ── One row of the unified table ────────────────────────────────────────────
+// Time-window rate-limit pressure for one logical model or one provider row
+// (#876). Shared by the Models table group header, the model detail page's
+// summary badges and its per-provider rows so all three read identically.
+// Renders nothing when there is no usage to report.
+export function RateLimitBadge({ rows, size = 'sm' }: { rows: RateLimitUsageRow[]; size?: 'sm' | 'md' }) {
+  const { t } = useI18n()
+  const tightest = tightestRateLimit(rows)
+  if (!tightest) return null
+  const ratio = tightest.limit > 0 ? tightest.used / tightest.limit : 0
+  const tone = tightest.used >= tightest.limit
+    ? 'bg-red-600/15 text-red-700 dark:text-red-400'
+    : ratio >= 0.7
+      ? 'bg-amber-600/15 text-amber-700 dark:text-amber-400'
+      : 'bg-muted text-muted-foreground'
+  const scale = size === 'md' ? 'text-[11px] px-2 py-0.5' : 'text-[10px] px-1.5 py-0.5'
+  return (
+    <span title={t('models.rateLimitUsageTitle')} className={`rounded-full tabular-nums ${scale} ${tone}`}>
+      {t('models.rateLimitUsage', { kind: tightest.kind, used: tightest.used, limit: tightest.limit })}
+    </span>
+  )
+}
+
 export function RowContent({
   row,
   rank,
@@ -129,6 +163,7 @@ export function RowContent({
   onToggle,
   providerName,
   providerTitle,
+  rateUsage,
 }: {
   row: Row
   rank: number
@@ -142,6 +177,8 @@ export function RowContent({
   // disambiguate. Never derived from row.endpointScope here: every custom row
   // carries a scope, so doing so would leak the base URL of a lone endpoint.
   providerTitle?: string
+  // This provider's own time-window usage (#876), when the caller fetched it.
+  rateUsage?: RateLimitUsageRow
 }) {
   const { t } = useI18n()
   const guard = (row.headroom ?? 1) * (row.rateLimit ?? 1)
@@ -157,6 +194,7 @@ export function RowContent({
           <span className="text-xs text-muted-foreground" title={providerTitle}>
             {providerName ?? providerLabel(row)}
           </span>
+          <RateLimitBadge rows={rateUsage ? [rateUsage] : []} />
           {row.supportsVision && (
             <span
               title={t('models.visionTitle')}
@@ -239,24 +277,99 @@ export const dragDots = (
   </svg>
 )
 
+// The rank cell, editable in manual mode (#1317). Dragging a model from rank
+// 140 to rank 3 across a long chain is dozens of rows of pointer travel; an
+// operator with a target rank in mind should just type it. The number is a
+// button that swaps in a tiny inline input: Enter commits, Escape cancels,
+// blur commits (matching how lightweight inline editors behave in spreadsheets
+// and OS file renames). Out-of-range or unparseable values are clamped by the
+// caller; an unchanged rank just closes the editor.
+export function RankEditor({ rank, onMoveRank }: { rank: number; onMoveRank: (toRank: number) => void }) {
+  const { t } = useI18n()
+  const [editing, setEditing] = useState(false)
+  const [draft, setDraft] = useState('')
+  // Set once the edit is settled (Enter, Escape or blur). Unmounting a focused
+  // input can fire blur after Escape/Enter already ran, so without this guard
+  // Escape could fall through to the blur-commit path, or Enter commit twice.
+  const settled = useRef(false)
+
+  function commit() {
+    if (settled.current) return
+    settled.current = true
+    setEditing(false)
+    const n = Number.parseInt(draft, 10)
+    if (Number.isFinite(n) && n > 0 && n !== rank) onMoveRank(n)
+  }
+
+  function cancel() {
+    settled.current = true
+    setEditing(false)
+  }
+
+  if (editing) {
+    return (
+      <input
+        type="number"
+        min={1}
+        autoFocus
+        value={draft}
+        onChange={e => setDraft(e.target.value)}
+        onClick={e => e.stopPropagation()}
+        onBlur={commit}
+        onKeyDown={e => {
+          e.stopPropagation()
+          if (e.key === 'Enter') commit()
+          if (e.key === 'Escape') cancel()
+        }}
+        aria-label={t('models.moveToRank')}
+        className="w-9 rounded border bg-background px-1 py-0.5 text-center font-mono text-xs tabular-nums"
+      />
+    )
+  }
+  return (
+    <button
+      type="button"
+      onClick={e => { e.stopPropagation(); settled.current = false; setDraft(String(rank)); setEditing(true) }}
+      title={t('models.moveToRank')}
+      aria-label={t('models.moveToRank')}
+      className="w-full text-center font-mono text-xs text-muted-foreground tabular-nums underline decoration-dotted decoration-transparent underline-offset-2 hover:decoration-current hover:text-foreground transition-colors"
+    >
+      {rank}
+    </button>
+  )
+}
+
 // The collapsed header row for a logical-model group: name, provider count,
 // union vision/tools badges, the best member's axis bars + score, and a single
 // switch that enables/disables every provider in the group.
-export function GroupHeaderCells({ group, rank, dragHandle, onToggleGroup, allRows }: {
+export function GroupHeaderCells({ group, rank, dragHandle, editableRank, onMoveRank, onToggleGroup, allRows, rateUsage }: {
   group: ModelGroupRow
   rank: number
   dragHandle?: ReactNode
+  // Manual mode only: renders the rank as a click-to-type jump editor (#1317).
+  editableRank?: boolean
+  onMoveRank?: (toRank: number) => void
   onToggleGroup: (memberIds: number[], enabled: boolean) => void
   // Every configured row, for endpoint disambiguation. Two relays serving one
   // model id land in different display groups the moment one copy is renamed,
   // so the group's own members are not a complete sibling set (#651).
   allRows?: readonly Row[]
+  // Time-window rate-limit usage by model db id (#876). Fetched ONCE at the page
+  // level and passed down: a query hook here would open one observer and one
+  // 15s poll timer per row, i.e. hundreds of them on a real catalog.
+  rateUsage?: ReadonlyMap<number, RateLimitUsageRow>
 }) {
   const { t } = useI18n()
   const anyEnabled = group.members.some(m => m.enabled)
   const solo = group.members.length === 1
   const best = group.members.reduce((b, m) => ((m.score ?? -1) > (b.score ?? -1) ? m : b), group.members[0])
   const guard = (best.headroom ?? 1) * (best.rateLimit ?? 1)
+  // Remaining time-window quota for this group (#876): the member with the most
+  // headroom decides the badge, since the group stays routable while any one of
+  // its providers can serve. Lookup is O(members) against the shared map.
+  const rateRows = rateUsage
+    ? group.members.flatMap(m => rateUsage.get(m.modelDbId) ?? [])
+    : []
   // Honest group display (#580): reliability/speed ranges come only from
   // members that were actually measured; when none were, show "no data" rather
   // than the shared exploration priors. Intelligence is catalog metadata, so
@@ -280,7 +393,11 @@ export function GroupHeaderCells({ group, rank, dragHandle, onToggleGroup, allRo
   return (
     <>
       <td className="py-2 pl-3 pr-1 w-6 align-middle">{dragHandle ?? <span className="text-muted-foreground/30 select-none">·</span>}</td>
-      <td className="py-2 pr-2 w-6 text-center font-mono text-xs text-muted-foreground tabular-nums align-middle">{rank}</td>
+      <td className="py-2 pr-2 w-6 text-center font-mono text-xs text-muted-foreground tabular-nums align-middle">
+        {editableRank && onMoveRank
+          ? <RankEditor rank={rank} onMoveRank={onMoveRank} />
+          : rank}
+      </td>
       <td className="py-2 pr-3 align-middle">
         <div className="flex items-center gap-1.5 min-w-0">
           <Link to={`/models/chat/${detailId}`} aria-label={t('models.viewProviders')} onClick={e => e.stopPropagation()} className="flex items-center gap-2 flex-wrap text-left min-w-0">
@@ -295,6 +412,7 @@ export function GroupHeaderCells({ group, rank, dragHandle, onToggleGroup, allRo
                 {quota.text}
               </span>
             )}
+            <RateLimitBadge rows={rateRows} />
             {maxCtx > 0 && (
               <span title={t('models.ctxTitle')} className="text-[10px] rounded-full px-1.5 py-0.5 bg-muted text-muted-foreground tabular-nums">
                 {t('models.ctxBadge', { size: formatContext(maxCtx) })}
@@ -341,15 +459,21 @@ export function GroupHeaderCells({ group, rank, dragHandle, onToggleGroup, allRo
   )
 }
 
-export function SortableGroupRow({ group, rank, onToggleGroup, allRows }: {
+export function SortableGroupRow({ group, rank, editableRank, onMoveRank, onToggleGroup, allRows, rateUsage }: {
   group: ModelGroupRow
   rank: number
+  editableRank?: boolean
+  onMoveRank?: (toRank: number) => void
   onToggleGroup: (memberIds: number[], enabled: boolean) => void
   allRows?: readonly Row[]
+  rateUsage?: ReadonlyMap<number, RateLimitUsageRow>
 }) {
   const { t } = useI18n()
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: `grp:${group.key}` })
   const anyEnabled = group.members.some(m => m.enabled)
+  // A fully exhausted group grays out (#1015) — but an all-members-disabled
+  // row keeps its stronger dim, so the two states never fight over opacity.
+  const depleted = anyEnabled && rateUsage !== undefined && isGroupDepleted(group.members, rateUsage)
   const navigate = useNavigate()
   const detailId = encodeURIComponent(group.members[0].canonicalId ?? group.members[0].modelId)
   const handle = (
@@ -368,9 +492,9 @@ export function SortableGroupRow({ group, rank, onToggleGroup, allRows }: {
       ref={setNodeRef}
       style={{ transform: CSS.Transform.toString(transform), transition }}
       onClick={() => navigate(`/models/chat/${detailId}`)}
-      className={`group/row border-b last:border-0 bg-card cursor-pointer transition-colors hover:[&>td]:bg-muted/50 [&>td:first-child]:rounded-l-lg [&>td:last-child]:rounded-r-lg ${isDragging ? 'opacity-50' : ''} ${anyEnabled ? '' : 'opacity-50'}`}
+      className={`group/row border-b last:border-0 bg-card cursor-pointer transition-colors hover:[&>td]:bg-muted/50 [&>td:first-child]:rounded-l-lg [&>td:last-child]:rounded-r-lg ${isDragging ? 'opacity-50' : ''} ${anyEnabled ? (depleted ? 'opacity-60' : '') : 'opacity-50'}`}
     >
-      <GroupHeaderCells group={group} rank={rank} dragHandle={handle} onToggleGroup={onToggleGroup} allRows={allRows} />
+      <GroupHeaderCells group={group} rank={rank} dragHandle={handle} editableRank={editableRank} onMoveRank={onMoveRank} onToggleGroup={onToggleGroup} allRows={allRows} rateUsage={rateUsage} />
     </tr>
   )
 }

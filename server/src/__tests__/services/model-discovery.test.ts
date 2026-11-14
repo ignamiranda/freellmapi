@@ -113,6 +113,78 @@ describe('parseModelCatalog tolerance (#488)', () => {
     });
   });
 
+  it.each([0, '0.000', '0e-400', '0e400'])('preserves explicit zero pricing (%s)', zero => {
+    expect(parseModelCatalog({
+      data: [{ id: 'zero', pricing: { prompt: zero, completion: zero, request: zero, image: zero } }],
+    })).toEqual([{ id: 'zero', ownedBy: null, priceNote: 'free', isFree: true }]);
+  });
+
+  it.each([
+    ['request', '0.000001', '$0.000001/request'],
+    ['image', '0.005', '$0.005/image'],
+  ])('keeps a positive %s charge in its advertised unit', (component, price, priceNote) => {
+    expect(parseModelCatalog({
+      data: [{ id: 'charged', pricing: { prompt: '0', completion: '0', [component]: price } }],
+    })).toEqual([{ id: 'charged', ownedBy: null, priceNote, isFree: false }]);
+  });
+
+  it('preserves a positive request-only price without token pricing', () => {
+    expect(parseModelCatalog({
+      data: [{ id: 'per-request', pricing: { request: 0.01 } }],
+    })).toEqual([{ id: 'per-request', ownedBy: null, priceNote: '$0.01/request', isFree: false }]);
+  });
+
+  it.each(['request', 'image'])('does not let a literal free alias hide an advertised %s charge', component => {
+    for (const [freeKey, pricingKey] of [['price', 'pricing'], ['pricing', 'price']]) {
+      expect(parseModelCatalog({
+        data: [{ id: 'charged', [freeKey]: 'Free', [pricingKey]: { prompt: '0', completion: '0', [component]: '0.01' } }],
+      })).toEqual([{ id: 'charged', ownedBy: null, priceNote: `$0.01/${component}`, isFree: false }]);
+    }
+  });
+
+  it.each([
+    ['incomplete token prices', { prompt: '0' }],
+    ['invalid completion', { prompt: '0', completion: 'unknown' }],
+    ['boolean pricing', false],
+    ['numeric pricing', 0],
+    ['null pricing', null],
+    ['array pricing', []],
+    ['blank pricing', ' '],
+    ['empty pricing', {}],
+  ])('leaves a free hint with conflicting %s unknown', (_name, pricing) => {
+    for (const [freeKey, pricingKey] of [['price', 'pricing'], ['pricing', 'price']]) {
+      expect(parseModelCatalog({
+        data: [{ id: 'unknown', [freeKey]: 'Free', [pricingKey]: pricing }],
+      })).toEqual([{ id: 'unknown', ownedBy: null }]);
+    }
+  });
+
+  it.each([
+    ['request underflow', { prompt: '0', completion: '0', request: '1e-400' }],
+    ['negative completion underflow', { prompt: '0', completion: '-1e-400' }],
+  ])('leaves %s unknown instead of accepting a rounded zero', (_name, pricing) => {
+    expect(parseModelCatalog({ data: [{ id: 'unknown', pricing }] })).toEqual([
+      { id: 'unknown', ownedBy: null },
+    ]);
+  });
+
+  it.each([
+    ['missing completion', { prompt: '0' }],
+    ['invalid completion', { prompt: '0', completion: 'unknown' }],
+    ['null completion', { prompt: '0', completion: null }],
+    ['blank completion', { prompt: '0', completion: ' ' }],
+    ['negative completion', { prompt: '0', completion: -1 }],
+    ['nonfinite completion', { prompt: '0', completion: Infinity }],
+    ['boolean completion', { prompt: '0', completion: false }],
+    ['missing prompt', { completion: '0' }],
+    ['invalid extra charge', { prompt: '0', completion: '0', request: 'unknown' }],
+    ['unsupported extra charge', { prompt: '0', completion: '0', web_search: '0.01' }],
+  ])('leaves %s pricing unknown instead of claiming free', (_name, pricing) => {
+    expect(parseModelCatalog({ data: [{ id: 'unknown', pricing }] })).toEqual([
+      { id: 'unknown', ownedBy: null },
+    ]);
+  });
+
   it('accepts a relay that ships ctx_len and a plain "free" price string (#685)', () => {
     // A generic relay, not Ollama: real /api/tags ships neither field.
     const [m] = parseModelCatalog({
@@ -185,5 +257,163 @@ describe('readCappedBody (#488)', () => {
       },
     });
     await expect(readCappedBody(new Response(body))).rejects.toBeInstanceOf(ModelDiscoveryError);
+  });
+});
+
+// #1051: an upstream that returns bare ids gives visionOf nothing to read, so
+// a VL model arrives looking exactly like a chat one. The id is the only
+// signal left.
+describe('vision inferred from the model id (#1051)', () => {
+  it('flags a VL model an upstream ships with no modality metadata', () => {
+    expect(parseModelCatalog({
+      data: [{ id: 'Qwen/Qwen2.5-VL-72B-Instruct' }],
+    })).toEqual([
+      { id: 'Qwen/Qwen2.5-VL-72B-Instruct', ownedBy: null, vision: true },
+    ]);
+  });
+
+  it('reads the version digits some VL ids carry', () => {
+    const [m] = parseModelCatalog({ data: [{ id: 'deepseek-ai/deepseek-vl2' }] });
+    expect(m.vision).toBe(true);
+  });
+
+  it('flags the named vision families', () => {
+    const ids = ['llava-1.5-7b', 'OpenGVLab/InternVL2-8B', 'mistralai/Pixtral-12B', 'llama-3.2-11b-vision'];
+    for (const id of ids) {
+      const [m] = parseModelCatalog({ data: [{ id }] });
+      expect(m.vision, id).toBe(true);
+    }
+  });
+
+  it('flags a bare string entry the same way', () => {
+    expect(parseModelCatalog(['Qwen2-VL-7B'])).toEqual([
+      { id: 'Qwen2-VL-7B', ownedBy: null, vision: true },
+    ]);
+  });
+
+  it('does not read `vl` out of a longer token', () => {
+    // A relay that puts its own stack in the id must not read as multimodal.
+    for (const id of ['vllm-proxy/qwen3-4b', 'acme-vlab-7b']) {
+      const [m] = parseModelCatalog({ data: [{ id }] });
+      expect(m.vision, id).toBeUndefined();
+    }
+  });
+
+  it('leaves a text-only id with no vision key at all', () => {
+    expect(parseModelCatalog({ data: [{ id: 'qwen3-4b' }] })).toEqual([
+      { id: 'qwen3-4b', ownedBy: null },
+    ]);
+  });
+
+  it('keeps an explicit upstream false over the id marker', () => {
+    const [m] = parseModelCatalog({
+      data: [{ id: 'some-vl-router', vision: false }],
+    });
+    expect(m.vision).toBe(false);
+  });
+
+  it('keeps upstream modality metadata authoritative when present', () => {
+    const [m] = parseModelCatalog({
+      data: [{ id: 'plain-chat-model', architecture: { input_modalities: ['text', 'image'] } }],
+    });
+    expect(m.vision).toBe(true);
+  });
+});
+
+// #1051, the non-vision half: SiliconFlow-style upstreams answer /v1/models
+// with bare ids, so a diffusion, whisper or video model used to register as a
+// chat model and 404 forever. The id (or explicit type metadata) now yields a
+// `kind`; absent kind still means "chat as far as anyone can tell".
+describe('non-chat kind inferred from the model id (#1051)', () => {
+  const kindOf = (id: string) => parseModelCatalog({ data: [{ id }] })[0]!.kind;
+
+  it('classifies the SiliconFlow ids from the issue', () => {
+    expect(kindOf('stabilityai/stable-diffusion-3-5-large')).toBe('image');
+    expect(kindOf('black-forest-labs/FLUX.1-dev')).toBe('image');
+    expect(kindOf('Kwai-Kolors/Kolors')).toBe('image');
+    expect(kindOf('FunAudioLLM/SenseVoiceSmall')).toBe('transcription');
+    expect(kindOf('FunAudioLLM/CosyVoice2-0.5B')).toBe('audio');
+    expect(kindOf('Wan-AI/Wan2.2-T2V-A14B')).toBe('video');
+    expect(kindOf('Wan-AI/Wan2.2-I2V-A14B')).toBe('video');
+  });
+
+  it('classifies the common whisper/tts/video families', () => {
+    expect(kindOf('whisper-large-v3')).toBe('transcription');
+    expect(kindOf('openai/whisper-large-v3-turbo')).toBe('transcription');
+    expect(kindOf('gpt-tts-1')).toBe('audio');
+    expect(kindOf('Lightricks/LTX-Video-0.9.5')).toBe('video');
+    expect(kindOf('tencent/HunyuanVideo')).toBe('video');
+    expect(kindOf('sdxl-turbo')).toBe('image');
+    expect(kindOf('sd3-medium')).toBe('image');
+    expect(kindOf('dall-e-3')).toBe('image');
+  });
+
+  it('classifies embedding ids, including bare `embed` tokens', () => {
+    expect(kindOf('text-embedding-3-small')).toBe('embedding');
+    expect(kindOf('nomic-embed-text')).toBe('embedding');
+    expect(kindOf('BAAI/bge-m3')).toBe('embedding');
+  });
+
+  it('leaves chat models without a kind key at all', () => {
+    expect(parseModelCatalog({ data: [{ id: 'qwen3-4b' }] })).toEqual([
+      { id: 'qwen3-4b', ownedBy: null },
+    ]);
+    expect(kindOf('deepseek-chat')).toBeUndefined();
+    expect(kindOf('claude-sonnet-5')).toBeUndefined();
+  });
+
+  it('a VL model stays a chat model that sees, never a media model', () => {
+    const [m] = parseModelCatalog({ data: [{ id: 'Qwen/Qwen2.5-VL-72B-Instruct' }] });
+    expect(m.vision).toBe(true);
+    expect(m.kind).toBeUndefined();
+  });
+
+  it('does not read markers out of longer tokens', () => {
+    expect(kindOf('sdk-helper-7b')).toBeUndefined();       // sdk is not sd
+    expect(kindOf('tootsie-8b')).toBeUndefined();          // no tts token
+    expect(kindOf('wandering-llama-3b')).toBeUndefined();  // wandering is not wan
+    expect(kindOf('videosaurus')).toBe('video');           // but a video token anywhere counts
+  });
+
+  it('classifies bare string entries the same way', () => {
+    expect(parseModelCatalog(['whisper-1'])).toEqual([
+      { id: 'whisper-1', ownedBy: null, kind: 'transcription' },
+    ]);
+  });
+
+  it('prefers explicit upstream type metadata over the id', () => {
+    const [m] = parseModelCatalog({ data: [{ id: 'mystery-model-9', type: 'text-to-image' }] });
+    expect(m.kind).toBe('image');
+    const [n] = parseModelCatalog({ data: [{ id: 'plain-9', object: 'embedding' }] });
+    expect(n.kind).toBe('embedding');
+  });
+
+  it('classifies bare "audio" and "image" type metadata (#1506)', () => {
+    // OpenRouter and similar OpenAI-compatible relays use bare `type` values.
+    // A model whose id carries no keyword at all must still be classified by
+    // its metadata, not silently fall through to chat and 404 every chain.
+    const [a] = parseModelCatalog({ data: [{ id: 'generic-model-7b', type: 'audio' }] });
+    expect(a.kind).toBe('audio');
+    const [i] = parseModelCatalog({ data: [{ id: 'generic-model-3b', type: 'image' }] });
+    expect(i.kind).toBe('image');
+    // The same bare value on a different metadata key classifies the same way.
+    const [m] = parseModelCatalog({ data: [{ id: 'm1', model_type: 'audio' }] });
+    expect(m.kind).toBe('audio');
+    const [n] = parseModelCatalog({ data: [{ id: 'm2', object: 'image' }] });
+    expect(n.kind).toBe('image');
+  });
+
+  it('keeps vision-chat task metadata as chat, not image or audio generation (#1506)', () => {
+    // Hugging Face style tasks name an input modality; only the bare values
+    // above mean a generation model.
+    for (const type of ['image-text-to-text', 'image-to-text', 'audio-text-to-text', 'any-to-any']) {
+      const [m] = parseModelCatalog({ data: [{ id: 'generic-model-9b', type }] });
+      expect(m.kind, type).toBeUndefined();
+    }
+  });
+
+  it("ignores OpenAI's uninformative object:'model'", () => {
+    const [m] = parseModelCatalog({ data: [{ id: 'gpt-x', object: 'model' }] });
+    expect(m.kind).toBeUndefined();
   });
 });

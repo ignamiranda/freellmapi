@@ -1,12 +1,16 @@
 import { Router } from 'express';
 import type { Request, Response } from 'express';
-import { getUnifiedApiKey, regenerateUnifiedKey, getSetting, setSetting } from '../db/index.js';
-import { applyProxyUrl, applyProxyEnabled, applyProxyBypass, isProxyActive, getProxyUrl, isProxyEnabled, getProxyBypassPlatforms, PROXY_SCHEMES } from '../lib/proxy.js';
+import { getUnifiedApiKey, regenerateUnifiedKey, getSetting, setSetting, getDb } from '../db/index.js';
+import { applyProxyUrl, applyProxyMode, applyProxyEnabled, applyProxyBypass, applyFetchRelayToken, encodeFetchRelayToken, isProxyActive, getProxyUrl, getProxyMode, getFetchRelayToken, isProxyEnabled, getProxyBypassPlatforms, probeProxyUrl, fetchRelayUrlError, DEFAULT_PROXY_PROBE_TARGET, PROXY_MODES, PROXY_SCHEMES } from '../lib/proxy.js';
+import { getProvider } from '../providers/index.js';
+import type { Platform } from '@freellmapi/shared/types.js';
+import type { ProxyMode } from '@freellmapi/shared/types.js';
 import { getSavedFusionConfig, setSavedFusionConfig, savedFusionConfigSchema, getFusionMaxK } from '../services/fusion.js';
 import { isUnifyEnabled, setUnifyEnabled, getUnifyOverrides, setUnifyOverrides, unifyOverridesSchema } from '../services/model-groups.js';
 import { getClaudeModelMap, setClaudeModelMap } from '../services/anthropic-map.js';
 import { getGeminiModelMap, setGeminiModelMap } from '../services/gemini-map.js';
 import { getOllamaEmulationMode } from './ollama.js';
+import { MIN_CONTEXT_WINDOW_SETTING, MIN_CONTEXT_WINDOW_PRESETS } from '../lib/min-context-window.js';
 import { UPDATE_CHECK_SETTING, isAutoUpdateCheckEnabled } from './update.js';
 import { listUrlTokens, mintUrlToken, revokeUrlToken } from '../services/url-tokens.js';
 import {
@@ -20,6 +24,8 @@ import {
   getCompressionConfig,
   setCompressionConfig,
 } from '../services/compression/config.js';
+import { getHeadroomThresholds, setHeadroomThresholds, getTaskWeightShare, setTaskWeightShare, getMinReliabilityFloor, setMinReliabilityFloor, isProviderMomentAttributionEnabled, setProviderMomentAttribution } from '../services/router.js';
+import { MCP_ENABLED_SETTING, isMcpServerEnabled } from './mcp.js';
 import { z } from 'zod';
 import { getAppVersion } from '../lib/app-version.js';
 import {
@@ -54,7 +60,7 @@ settingsRouter.put('/update-check', (req: Request, res: Response) => {
   if (!parsed.success) {
     res.status(400).json({
       error: {
-        message: `Invalid update check setting: ${parsed.error.errors.map(error => error.message).join(', ')}`,
+        message: `Invalid update check setting: ${parsed.error.issues.map(error => error.message).join(', ')}`,
         type: 'invalid_request_error',
       },
     });
@@ -71,7 +77,7 @@ settingsRouter.get('/compression', (_req: Request, res: Response) => {
 settingsRouter.put('/compression', (req: Request, res: Response) => {
   const parsed = compressionUpdateSchema.safeParse(req.body);
   if (!parsed.success) {
-    const detail = parsed.error.errors
+    const detail = parsed.error.issues
       .map(e => (e.path.length ? `${e.path.join('.')}: ${e.message}` : e.message))
       .slice(0, 5)
       .join(', ');
@@ -100,7 +106,7 @@ const unifyPutSchema = z.object({
 settingsRouter.put('/unify', (req: Request, res: Response) => {
   const parsed = unifyPutSchema.safeParse(req.body);
   if (!parsed.success) {
-    const detail = parsed.error.errors.map(e => (e.path.length ? `${e.path.join('.')}: ${e.message}` : e.message)).slice(0, 5).join(', ');
+    const detail = parsed.error.issues.map(e => (e.path.length ? `${e.path.join('.')}: ${e.message}` : e.message)).slice(0, 5).join(', ');
     res.status(400).json({ error: { message: `Invalid unify settings: ${detail}`, type: 'invalid_request_error' } });
     return;
   }
@@ -119,12 +125,33 @@ settingsRouter.get('/fusion', (_req: Request, res: Response) => {
 settingsRouter.put('/fusion', (req: Request, res: Response) => {
   const parsed = savedFusionConfigSchema.safeParse(req.body);
   if (!parsed.success) {
-    const detail = parsed.error.errors.map(e => (e.path.length ? `${e.path.join('.')}: ${e.message}` : e.message)).slice(0, 5).join(', ');
+    const detail = parsed.error.issues.map(e => (e.path.length ? `${e.path.join('.')}: ${e.message}` : e.message)).slice(0, 5).join(', ');
     res.status(400).json({ error: { message: `Invalid fusion config: ${detail}`, type: 'invalid_request_error' } });
     return;
   }
   const saved = setSavedFusionConfig(parsed.data);
   res.json({ config: saved, maxK: getFusionMaxK() });
+});
+
+// ── MCP server lifecycle (#925, MVP-1) ──────────────────────────────────────
+// Config surface for the /mcp introspection server. The Keys page renders this
+// as a switch under Agent compatibility; the stored default is seeded once by
+// migration so upgrades keep serving the clients they already had.
+
+settingsRouter.get('/enable-mcp', (_req: Request, res: Response) => {
+  res.json({ enabled: isMcpServerEnabled() });
+});
+
+const enableMcpSchema = z.object({ enabled: z.boolean() });
+
+settingsRouter.put('/enable-mcp', (req: Request, res: Response) => {
+  const parsed = enableMcpSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: { message: 'Invalid MCP setting: enabled must be a boolean.', type: 'invalid_request_error' } });
+    return;
+  }
+  setSetting(MCP_ENABLED_SETTING, parsed.data.enabled ? '1' : '0');
+  res.json({ enabled: parsed.data.enabled });
 });
 
 // Get the Claude Code model map (opus/sonnet/haiku/default → 'auto' | model_id).
@@ -135,13 +162,15 @@ settingsRouter.get('/anthropic-map', (_req: Request, res: Response) => {
 });
 
 // Update the Claude Code model map. Partial: send just the families you want to
-// change; each value is 'auto' or a catalog model_id.
+// change; each value is 'auto', a catalog model_id, or a tier selector
+// (`tier:pro` | `tier:mid` | `tier:normal`) that routes over the whole
+// capability tier instead of one model.
 settingsRouter.put('/anthropic-map', (req: Request, res: Response) => {
   try {
     res.json({ map: setClaudeModelMap(req.body) });
   } catch (err: any) {
-    const detail = err?.errors
-      ? err.errors.map((e: any) => (e.path?.length ? `${e.path.join('.')}: ${e.message}` : e.message)).slice(0, 5).join(', ')
+    const detail = err?.issues
+      ? err.issues.map((e: any) => (e.path?.length ? `${e.path.join('.')}: ${e.message}` : e.message)).slice(0, 5).join(', ')
       : (err?.message ?? 'invalid');
     res.status(400).json({ error: { message: `Invalid anthropic model map: ${detail}`, type: 'invalid_request_error' } });
   }
@@ -155,8 +184,8 @@ settingsRouter.put('/gemini-map', (req: Request, res: Response) => {
   try {
     res.json({ map: setGeminiModelMap(req.body) });
   } catch (err: any) {
-    const detail = err?.errors
-      ? err.errors.map((e: any) => (e.path?.length ? `${e.path.join('.')}: ${e.message}` : e.message)).slice(0, 5).join(', ')
+    const detail = err?.issues
+      ? err.issues.map((e: any) => (e.path?.length ? `${e.path.join('.')}: ${e.message}` : e.message)).slice(0, 5).join(', ')
       : (err?.message ?? 'invalid');
     res.status(400).json({ error: { message: `Invalid Gemini model map: ${detail}`, type: 'invalid_request_error' } });
   }
@@ -179,7 +208,7 @@ settingsRouter.put('/agent-compatibility', (req: Request, res: Response) => {
   if (!parsed.success) {
     res.status(400).json({
       error: {
-        message: `Invalid agent compatibility settings: ${parsed.error.errors.map(error => error.message).join(', ')}`,
+        message: `Invalid agent compatibility settings: ${parsed.error.issues.map(error => error.message).join(', ')}`,
         type: 'invalid_request_error',
       },
     });
@@ -253,7 +282,7 @@ const outputLimitPutSchema = z.object({
 settingsRouter.put('/output-limit', (req: Request, res: Response) => {
   const parsed = outputLimitPutSchema.safeParse(req.body);
   if (!parsed.success) {
-    const detail = parsed.error.errors
+    const detail = parsed.error.issues
       .map(e => (e.path.length ? `${e.path.join('.')}: ${e.message}` : e.message))
       .slice(0, 5)
       .join(', ');
@@ -262,6 +291,38 @@ settingsRouter.put('/output-limit', (req: Request, res: Response) => {
   }
   setSetting(UNIFIED_MAX_TOKENS_SETTING, String(parsed.data.mode));
   res.json(outputLimitState());
+});
+
+// Get the min-context-window pool floor ('off' = disabled, or a preset key
+// like '128k'). See lib/min-context-window.ts minContextWindowFloor().
+settingsRouter.get('/min-context-window', (_req: Request, res: Response) => {
+  let value = 'off';
+  try {
+    value = getSetting(MIN_CONTEXT_WINDOW_SETTING) || 'off';
+  } catch {
+    // DB not ready — report the disabled default rather than failing.
+  }
+  res.json({ value, presets: MIN_CONTEXT_WINDOW_PRESETS });
+});
+
+const minContextWindowPutSchema = z.object({
+  value: z.union([
+    z.literal('off'),
+    z.string().regex(/^(32k|128k|512k|1m)$/i),
+  ]),
+});
+
+// Update the min-context-window pool floor. Upward-compatible by construction:
+// '128k' keeps every model at or above 128k (including 512k and 1M). Takes
+// effect on the next routed request — no restart.
+settingsRouter.put('/min-context-window', (req: Request, res: Response) => {
+  const parsed = minContextWindowPutSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: { message: "Invalid min context window: value must be 'off', '32k', '128k', '512k', or '1m'", type: 'invalid_request_error' } });
+    return;
+  }
+  setSetting(MIN_CONTEXT_WINDOW_SETTING, parsed.data.value.toLowerCase());
+  res.json({ value: parsed.data.value.toLowerCase(), presets: MIN_CONTEXT_WINDOW_PRESETS });
 });
 
 // Get the request guardrails (per-request token budget + failover circuit
@@ -278,12 +339,125 @@ const guardrailsPutSchema = z.object({
   maxConsecutiveUpstreamFails: z.number().int().min(0).optional(),
 });
 
+// Get the headroom guardrail thresholds (#899): the remaining-budget fraction
+// at which proactive demotion begins and the score floor at 0 remaining. Both
+// are decimals (0.2 = 20%). null = the scoring.ts default is in effect.
+settingsRouter.get('/headroom', (_req: Request, res: Response) => {
+  const { rampStart, floor } = getHeadroomThresholds();
+  res.json({ rampStart: rampStart ?? null, floor: floor ?? null });
+});
+
+const headroomPutSchema = z.object({
+  rampStart: z.number().min(0).max(1).nullable().optional(),
+  floor: z.number().min(0).max(1).nullable().optional(),
+});
+
+// Update the headroom guardrail thresholds. null clears a threshold back to the
+// scoring.ts default. Takes effect on the next request — no restart needed.
+settingsRouter.put('/headroom', (req: Request, res: Response) => {
+  const parsed = headroomPutSchema.safeParse(req.body);
+  if (!parsed.success) {
+    const detail = parsed.error.issues
+      .map(e => (e.path.length ? `${e.path.join('.')}: ${e.message}` : e.message))
+      .slice(0, 5)
+      .join(', ');
+    res.status(400).json({ error: { message: `Invalid headroom thresholds: ${detail}`, type: 'invalid_request_error' } });
+    return;
+  }
+  try {
+    setHeadroomThresholds(parsed.data.rampStart, parsed.data.floor);
+    const { rampStart, floor } = getHeadroomThresholds();
+    res.json({ rampStart: rampStart ?? null, floor: floor ?? null });
+  } catch (err: any) {
+    res.status(400).json({ error: { message: `Invalid headroom thresholds: ${err.message}`, type: 'invalid_request_error' } });
+  }
+});
+
+// Task-type weight share (#1127 follow-up): the fraction of one bandit axis
+// moved onto the other when a request declares/derives a task type (code →
+// intelligence; chat → speed). 0 = bias disabled. null = scoring.ts default.
+settingsRouter.get('/task-weight-share', (_req: Request, res: Response) => {
+  res.json({ share: getTaskWeightShare() });
+});
+
+const taskWeightSharePutSchema = z.object({
+  share: z.number().min(0).max(1).nullable().optional(),
+});
+
+// Update the task-type weight share. null clears back to the default. Takes
+// effect on the next request — no restart needed.
+settingsRouter.put('/task-weight-share', (req: Request, res: Response) => {
+  const parsed = taskWeightSharePutSchema.safeParse(req.body);
+  if (!parsed.success || parsed.data.share === undefined) {
+    res.status(400).json({ error: { message: 'Invalid task-weight-share: send {"share": 0..1 | null}', type: 'invalid_request_error' } });
+    return;
+  }
+  try {
+    setTaskWeightShare(parsed.data.share);
+    res.json({ share: getTaskWeightShare() });
+  } catch (err: any) {
+    res.status(400).json({ error: { message: `Invalid task-weight-share: ${err.message}`, type: 'invalid_request_error' } });
+  }
+});
+
+// Minimum reliability floor (#filter): drop models whose observed success rate
+// falls below this decimal (0.8 = 80%) from routing. Under-observed models stay
+// in the exploration pool, and the floor never empties the whole chain. null =
+// disabled (the default for existing installs).
+settingsRouter.get('/min-reliability-floor', (_req: Request, res: Response) => {
+  res.json({ floor: getMinReliabilityFloor() ?? null });
+});
+
+const minReliabilityFloorPutSchema = z.object({
+  floor: z.number().min(0).max(1).nullable().optional(),
+});
+
+// Update the minimum reliability floor. null clears back to disabled. Takes
+// effect on the next request — no restart needed.
+settingsRouter.put('/min-reliability-floor', (req: Request, res: Response) => {
+  const parsed = minReliabilityFloorPutSchema.safeParse(req.body);
+  if (!parsed.success || parsed.data.floor === undefined) {
+    res.status(400).json({ error: { message: 'Invalid min-reliability-floor: send {"floor": 0..1 | null}', type: 'invalid_request_error' } });
+    return;
+  }
+  try {
+    setMinReliabilityFloor(parsed.data.floor);
+    res.json({ floor: getMinReliabilityFloor() ?? null });
+  } catch (err: any) {
+    res.status(400).json({ error: { message: `Invalid min-reliability-floor: ${err.message}`, type: 'invalid_request_error' } });
+  }
+});
+
+// Provider-moment failure attribution (opt-in, #1347): tag 429 / 5xx /
+// timeout / transport failures as the provider's bad minute so they steer the
+// key without counting against the model's reliability. Off by default; the
+// ROUTER_PROVIDER_MOMENT_ATTRIBUTION env var pins the behaviour when set.
+settingsRouter.get('/provider-moment-attribution', (_req: Request, res: Response) => {
+  res.json({ enabled: isProviderMomentAttributionEnabled() });
+});
+
+const providerMomentAttributionPutSchema = z.object({
+  enabled: z.boolean(),
+});
+
+// Update the failure-attribution toggle. Takes effect immediately — the
+// setter force-refreshes the stats cache that bakes the filter in.
+settingsRouter.put('/provider-moment-attribution', (req: Request, res: Response) => {
+  const parsed = providerMomentAttributionPutSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: { message: 'Invalid provider-moment-attribution: send {"enabled": true|false}', type: 'invalid_request_error' } });
+    return;
+  }
+  setProviderMomentAttribution(parsed.data.enabled);
+  res.json({ enabled: isProviderMomentAttributionEnabled() });
+});
+
 // Update the guardrails. Partial: send just the knob you want to change.
 // Takes effect on the next request — no restart needed. 0 disables a knob.
 settingsRouter.put('/guardrails', (req: Request, res: Response) => {
   const parsed = guardrailsPutSchema.safeParse(req.body);
   if (!parsed.success) {
-    const detail = parsed.error.errors.map(e => (e.path.length ? `${e.path.join('.')}: ${e.message}` : e.message)).slice(0, 5).join(', ');
+    const detail = parsed.error.issues.map(e => (e.path.length ? `${e.path.join('.')}: ${e.message}` : e.message)).slice(0, 5).join(', ');
     res.status(400).json({ error: { message: `Invalid guardrail settings: ${detail}`, type: 'invalid_request_error' } });
     return;
   }
@@ -314,46 +488,84 @@ settingsRouter.post('/api-key/regenerate', (_req: Request, res: Response) => {
 settingsRouter.get('/proxy', (_req: Request, res: Response) => {
   res.json({
     proxyUrl: getProxyUrl(),
+    proxyMode: getProxyMode(),
+    fetchRelayTokenConfigured: Boolean(getFetchRelayToken()),
     enabled: isProxyEnabled(),
     bypassPlatforms: getProxyBypassPlatforms(),
     active: isProxyActive(),
   });
 });
 
-// Set the proxy settings. Accepts partial updates: proxyUrl, enabled, bypassPlatforms.
+// A forward proxy only tunnels the TLS session, so plain http to the proxy is
+// fine. A relay is the opposite: the provider API key and the relay token ride
+// inside the request it forwards, in the clear, so the hop to the relay has to
+// be https unless the relay is on this machine. fetchRelayUrlError owns that
+// rule and the boot-time env guard applies the same one.
+function proxyUrlError(proxyUrl: string, proxyMode: ProxyMode): string | undefined {
+  if (!proxyUrl) return undefined;
+  if (proxyMode === 'fetch-relay') return fetchRelayUrlError(proxyUrl);
+  try {
+    const protocol = new URL(proxyUrl).protocol;
+    if (!PROXY_SCHEMES.includes(protocol)) {
+      return 'Proxy URL must use http, https, socks5, socks5h, socks4, or socks4a scheme';
+    }
+  } catch {
+    return 'Invalid proxy URL — must be a valid URL like socks5://host:port';
+  }
+  return undefined;
+}
+
+// Set the proxy settings. Accepts partial updates.
 settingsRouter.put('/proxy', (req: Request, res: Response) => {
-  const { proxyUrl, enabled, bypassPlatforms } = req.body as {
+  const { proxyUrl, proxyMode, fetchRelayToken, enabled, bypassPlatforms } = req.body as {
     proxyUrl?: string;
+    proxyMode?: ProxyMode;
+    fetchRelayToken?: string;
     enabled?: boolean;
     bypassPlatforms?: string[];
   };
 
+  if (proxyMode !== undefined && !PROXY_MODES.includes(proxyMode)) {
+    res.status(400).json({
+      error: { message: 'Proxy mode must be forward or fetch-relay', type: 'invalid_request_error' },
+    });
+    return;
+  }
+
+  // Only validate the URL when this request actually decides it. A body that
+  // touches neither proxyUrl nor proxyMode — the enabled switch, the
+  // per-platform bypass list — must not 400 on an ambient ALL_PROXY value the
+  // dashboard never set and cannot fix (getProxyUrl may return exactly that).
+  if (typeof proxyUrl === 'string' || proxyMode !== undefined) {
+    const nextMode = proxyMode ?? getProxyMode();
+    const nextUrl = typeof proxyUrl === 'string' ? proxyUrl.trim() : getProxyUrl();
+    const urlError = proxyUrlError(nextUrl, nextMode);
+    if (urlError) {
+      res.status(400).json({ error: { message: urlError, type: 'invalid_request_error' } });
+      return;
+    }
+  }
+
   // --- proxyUrl ---
   if (typeof proxyUrl === 'string') {
     const trimmed = proxyUrl.trim();
-    if (trimmed) {
-      try {
-        const u = new URL(trimmed);
-        if (!PROXY_SCHEMES.includes(u.protocol)) {
-          res.status(400).json({
-            error: {
-              message: 'Proxy URL must use http, https, socks5, socks5h, socks4, or socks4a scheme',
-              type: 'invalid_request_error',
-            },
-          });
-          return;
-        }
-      } catch {
-        res.status(400).json({
-          error: { message: 'Invalid proxy URL — must be a valid URL like socks5://host:port', type: 'invalid_request_error' },
-        });
-        return;
-      }
-      setSetting('proxy_url', trimmed);
-    } else {
-      setSetting('proxy_url', '');
-    }
+    setSetting('proxy_url', trimmed);
     applyProxyUrl(trimmed);
+  }
+
+  // --- proxyMode ---
+  if (proxyMode !== undefined) {
+    setSetting('proxy_mode', proxyMode);
+    applyProxyMode(proxyMode);
+  }
+
+  // --- fetchRelayToken ---
+  // Never return this value from the API. Undefined retains the saved token;
+  // an explicit empty string clears it.
+  if (typeof fetchRelayToken === 'string') {
+    const trimmed = fetchRelayToken.trim();
+    setSetting('fetch_relay_token', encodeFetchRelayToken(trimmed));
+    applyFetchRelayToken(trimmed);
   }
 
   // --- enabled ---
@@ -371,8 +583,80 @@ settingsRouter.put('/proxy', (req: Request, res: Response) => {
 
   res.json({
     proxyUrl: getProxyUrl(),
+    proxyMode: getProxyMode(),
+    fetchRelayTokenConfigured: Boolean(getFetchRelayToken()),
     enabled: isProxyEnabled(),
     bypassPlatforms: getProxyBypassPlatforms(),
     active: isProxyActive(),
   });
+});
+
+// Test proxy connectivity WITHOUT saving (#863). The dashboard's "Test" button
+// sends the DRAFT value; an empty body falls back to the saved proxy URL. The
+// probe never persists anything — it only builds a throwaway dispatcher and
+// measures a round trip through the (draft or saved) proxy.
+/**
+ * What the proxy probe should call.
+ *
+ * The question the Test button answers is "can outbound traffic from THIS
+ * install reach the upstreams it routes to", so the target is the /models
+ * endpoint of a provider the operator actually holds an enabled key for —
+ * preferring one that is not bypassing the proxy, since a bypassed platform
+ * would not exercise the proxy at all. PROXY_TEST_URL overrides everything for
+ * air-gapped or mirror-only deployments. With no keys at all there is no
+ * upstream to name, and only then does the neutral fallback apply.
+ */
+function proxyProbeTarget(): string {
+  const override = (process.env.PROXY_TEST_URL ?? '').trim();
+  if (override) return override;
+
+  let platforms: { platform: string }[] = [];
+  try {
+    platforms = getDb().prepare(
+      `SELECT DISTINCT platform FROM api_keys WHERE enabled = 1 ORDER BY platform`,
+    ).all() as { platform: string }[];
+  } catch {
+    return DEFAULT_PROXY_PROBE_TARGET;
+  }
+
+  const bypassed = new Set(getProxyBypassPlatforms());
+  const candidates = [
+    ...platforms.filter(row => !bypassed.has(row.platform)),
+    ...platforms.filter(row => bypassed.has(row.platform)),
+  ];
+  for (const row of candidates) {
+    // 'custom' has no single registered base URL, and a provider may expose no
+    // OpenAI-style catalog route at all; skip rather than invent one.
+    if (row.platform === 'custom') continue;
+    const url = (getProvider(row.platform as Platform) as { modelsUrl?: string } | undefined)?.modelsUrl;
+    if (typeof url === 'string' && /^https?:\/\//i.test(url)) return url;
+  }
+  return DEFAULT_PROXY_PROBE_TARGET;
+}
+
+settingsRouter.post('/proxy/test', async (req: Request, res: Response) => {
+  const { proxyUrl, proxyMode, fetchRelayToken } = (req.body ?? {}) as {
+    proxyUrl?: string;
+    proxyMode?: ProxyMode;
+    fetchRelayToken?: string;
+  };
+  if (proxyMode !== undefined && !PROXY_MODES.includes(proxyMode)) {
+    res.status(400).json({ error: { message: 'Proxy mode must be forward or fetch-relay', type: 'invalid_request_error' } });
+    return;
+  }
+  const mode = proxyMode ?? getProxyMode();
+  const url = (proxyUrl ?? '').trim() || getProxyUrl();
+  const urlError = proxyUrlError(url, mode);
+  if (urlError) {
+    res.status(400).json({ error: { message: urlError, type: 'invalid_request_error' } });
+    return;
+  }
+  const result = await probeProxyUrl(proxyUrl, {
+    targetUrl: proxyProbeTarget(),
+    mode,
+    relayToken: typeof fetchRelayToken === 'string' && fetchRelayToken.trim()
+      ? fetchRelayToken.trim()
+      : getFetchRelayToken(),
+  });
+  res.json(result);
 });

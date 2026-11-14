@@ -1,6 +1,7 @@
 import type { ModelListRow } from '@freellmapi/shared/types.js';
 import { getDb } from '../db/index.js';
 import { isUnifyEnabled, getModelGroups } from './model-groups.js';
+import { hasUsableKeyForModel } from './router.js';
 
 // Shared catalog-listing logic behind both the OpenAI `GET /v1/models` and the
 // Anthropic `GET /v1/models` endpoints, so the two wire formats list the exact
@@ -20,6 +21,11 @@ export interface NormalizedModel {
   // `supported_parameters` so agents can pick knobs per model.
   platforms: string[];
   supportsTools: boolean;
+  // Dynamic execution status for agents: `ready` (a key can serve it right
+  // now), `needsKey` (disabled, or no enabled key matches it — available=0's
+  // breakdown), or `exhausted` (keys exist but every one is currently blocked,
+  // so a request would fail immediately).
+  executionStatus: 'ready' | 'needsKey' | 'exhausted';
 }
 
 export interface ModelListing {
@@ -29,6 +35,39 @@ export interface ModelListing {
   // among models that can serve a request right now (null when nothing is
   // connected). Computed over available models regardless of any caller filter.
   autoContextWindow: number | null;
+}
+
+// `ready` — at least one key could actually serve a request for this model
+// right now: enabled, healthy or never probed (probing is lazy, so an unprobed
+// key counts as usable), not scoped away from the model (#657), not on
+// cooldown, and inside its rate and token windows. `exhausted` — keys match
+// the model but every one of them is currently blocked, so a request would
+// fail straight away. `needsKey` — nothing matches it at all, or the model is
+// disabled.
+//
+// The gates are the router's own (hasOtherUsableKey), deliberately rather than
+// a second reading of api_keys.status: a live 429 never writes that column, it
+// writes a cooldown row (see services/ratelimit.ts, lib/fallback-loop.ts), so
+// status alone reports a cooling-down model as ready.
+function executionStatusFor(modelDbIds: number[], available: number): 'ready' | 'needsKey' | 'exhausted' {
+  if (available !== 1) return 'needsKey';
+  return modelDbIds.some(id => hasUsableKeyForModel(id)) ? 'ready' : 'exhausted';
+}
+
+/**
+ * The context window to ADVERTISE for an entry the router can serve from
+ * several models (auto, fusion, a named chain, a unify group): the largest
+ * window that most of those models hold, i.e. the upper median, not the max.
+ * Clients size their context to this number (OpenClaw compacts against it),
+ * and advertising the single biggest window meant one 1M model made `auto`
+ * claim 1M, so sessions grew until every request carried 500k+ tokens that
+ * most of the pool rejects (#1717). Larger requests still route: the router's
+ * size gates send them to the models that can hold them.
+ */
+export function servableContextWindow(windows: readonly (number | null | undefined)[]): number | null {
+  const known = windows.filter((w): w is number => typeof w === 'number' && w > 0).sort((a, b) => b - a);
+  if (known.length === 0) return null;
+  return known[Math.floor(known.length / 2)]!;
 }
 
 export function buildModelListing(): ModelListing {
@@ -55,17 +94,20 @@ export function buildModelListing(): ModelListing {
     const byId = new Map(rows.map(r => [r.id, r]));
     allListed = getModelGroups().map(g => {
       const infos = g.members.map(m => byId.get(m.model_db_id)).filter(Boolean) as AvailRow[];
-      const ctxs = infos.map(i => i.context_window).filter((c): c is number => c != null);
+      const available = infos.some(i => i.available === 1) ? 1 : 0;
       return {
         id: g.canonicalId,
         name: g.groupLabel,
         ownedBy: 'freellmapi',
-        available: infos.some(i => i.available === 1) ? 1 : 0,
+        available,
         enabled: infos.some(i => i.enabled === 1) ? 1 : 0,
-        contextWindow: ctxs.length ? Math.max(...ctxs) : null,
+        contextWindow: servableContextWindow(infos.map(i => i.context_window)),
         intel: infos.length ? Math.min(...infos.map(i => i.intelligence_rank)) : Number.MAX_SAFE_INTEGER,
         platforms: [...new Set(infos.map(i => i.platform))],
         supportsTools: infos.some(i => i.supports_tools === 1),
+        // A group is ready when ANY member can serve it — that is exactly the
+        // choice the router has when it dispatches the group.
+        executionStatus: executionStatusFor(g.members.map(m => m.model_db_id), available),
       };
     });
   } else {
@@ -91,6 +133,7 @@ export function buildModelListing(): ModelListing {
       intel: m.intelligence_rank,
       platforms: [m.platform],
       supportsTools: m.supports_tools === 1,
+      executionStatus: executionStatusFor([m.id], m.available),
     }));
   }
 
@@ -98,12 +141,9 @@ export function buildModelListing(): ModelListing {
   allListed.sort((a, b) =>
     (b.available - a.available) || (b.enabled - a.enabled) || (a.intel - b.intel) || a.name.localeCompare(b.name));
 
-  const availableContextWindows = allListed
-    .filter(m => m.available === 1 && m.contextWindow != null)
-    .map(m => m.contextWindow as number);
-  const autoContextWindow = availableContextWindows.length > 0
-    ? Math.max(...availableContextWindows)
-    : null;
+  const autoContextWindow = servableContextWindow(
+    allListed.filter(m => m.available === 1).map(m => m.contextWindow),
+  );
 
   return { models: allListed, autoContextWindow };
 }

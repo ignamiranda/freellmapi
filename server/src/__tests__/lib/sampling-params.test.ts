@@ -71,6 +71,23 @@ describe('extendedBodyParams (per-platform policy)', () => {
     expect(body.response_format).toEqual({ type: 'json_object' });
   });
 
+  it('radeon: keeps only documented knobs and clamps reasoning to the shared roster', () => {
+    const body = extendedBodyParams('radeon', { ...allSet, reasoning_effort: 'high' });
+    for (const k of ['top_k', 'min_p', 'seed', 'repetition_penalty', 'logit_bias', 'logprobs', 'top_logprobs']) {
+      expect(body).not.toHaveProperty(k);
+    }
+    expect(body.presence_penalty).toBe(1);
+    expect(body.frequency_penalty).toBe(-1);
+    expect(body.response_format).toEqual({ type: 'json_object' });
+    expect(body.reasoning_effort).toBe('medium');
+  });
+
+  it('radeon: downgrades unsupported JSON Schema output to JSON-object mode', () => {
+    const schema = { type: 'json_schema' as const, json_schema: { name: 'answer', schema: { type: 'object' } } };
+    expect(extendedBodyParams('radeon', { response_format: schema }).response_format)
+      .toEqual({ type: 'json_object' });
+  });
+
   it('aihorde: drops the entire extended set', () => {
     expect(extendedBodyParams('aihorde', allSet)).toEqual({});
   });
@@ -131,7 +148,6 @@ describe('reasoning_effort (request-side reasoning control)', () => {
   it('forwarded verbatim on openai-compat platforms without a droplist entry', () => {
     expect(extendedBodyParams('groq', { reasoning_effort: 'medium' }).reasoning_effort).toBe('medium');
     expect(extendedBodyParams('cerebras', { reasoning_effort: 'none' }).reasoning_effort).toBe('none');
-    expect(extendedBodyParams('github', { reasoning_effort: 'high' }).reasoning_effort).toBe('high');
   });
 
   it('stripped for platforms with no support (never 400s a strict upstream)', () => {
@@ -189,12 +205,15 @@ describe('reasoning_effort normalization (#619 — off-scale values must not 400
     expect(pickSamplingParams({ reasoning_effort: 'nonsense', seed: 3 })).toEqual({ seed: 3 });
   });
 
-  it('per-platform clamping: github takes only low/medium/high', () => {
-    expect(extendedBodyParams('github', { reasoning_effort: 'none' }).reasoning_effort).toBe('low');
-    expect(extendedBodyParams('github', { reasoning_effort: 'minimal' }).reasoning_effort).toBe('low');
-    expect(extendedBodyParams('github', { reasoning_effort: 'medium' }).reasoning_effort).toBe('medium');
+  it('per-platform clamping: groq takes only low/medium/high', () => {
+    // Groq's enum is the same three values, so 'none'/'minimal' are clamped
+    // instead of being sent and 400ing the request off the platform.
+    expect(extendedBodyParams('groq', { reasoning_effort: 'none' }).reasoning_effort).toBe('low');
+    expect(extendedBodyParams('groq', { reasoning_effort: 'minimal' }).reasoning_effort).toBe('low');
+    expect(extendedBodyParams('groq', { reasoning_effort: 'medium' }).reasoning_effort).toBe('medium');
+    expect(extendedBodyParams('groq', { reasoning_effort: 'high' }).reasoning_effort).toBe('high');
     // Platforms without a restriction still get the value verbatim.
-    expect(extendedBodyParams('groq', { reasoning_effort: 'none' }).reasoning_effort).toBe('none');
+    expect(extendedBodyParams('cerebras', { reasoning_effort: 'none' }).reasoning_effort).toBe('none');
   });
 });
 

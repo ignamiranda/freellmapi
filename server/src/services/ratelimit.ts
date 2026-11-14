@@ -1,7 +1,9 @@
 // Sliding window rate limit tracker with SQLite persistence.
 
-import { getDb } from '../db/index.js';
+import { getDb, getSetting, setSetting } from '../db/index.js';
 import { isLoopbackOrPrivateUrl } from '../lib/url-guard.js';
+import { parseModelScope, scopeAllows } from '../lib/model-scope.js';
+import { providerTimeoutMs } from '../lib/provider-timeout.js';
 
 interface Window {
   timestamps: number[];
@@ -69,15 +71,34 @@ const leases = new Map<number, Lease>();
 let nextLeaseId = 1;
 
 // A lease should always be released explicitly by the fallback loop's finally
-// block. This bound is the backstop for a path that somehow doesn't: without it
-// a single leaked lease would count against a key's concurrency budget forever.
-// Comfortably longer than the per-attempt provider timeout.
-const LEASE_MAX_AGE_MS = 2 * MINUTE;
+// block. Pruning is the backstop for a path that somehow doesn't: without it a
+// single leaked lease would count against a key's concurrency budget forever.
+//
+// The bound has to outlive the request it stands for, not the other way round. A
+// flat two minutes did not: the slow platforms use a 120-second chat timeout and
+// a streaming call keeps running after the response headers arrive, so a live
+// lease was pruned mid-request, a second request saw neither the in-flight lease
+// nor the recorded usage, and both could pass RPM, TPM, the daily cap and the
+// concurrency cap. So the age comes from the platform's own timeout, with a
+// floor and a margin, and a platform configured with no timeout at all
+// (PROVIDER_TIMEOUT_<PLATFORM>=0) is never aged out. The floor is 30 minutes
+// because the timeout read here is the env override or a 120s default, not a
+// provider's built-in value: AMD Radeon is built with a 600s timeout for long
+// reasoning calls, and a stream runs on past that first-byte deadline.
+const LEASE_BACKSTOP_FLOOR_MS = 30 * MINUTE;
+const LEASE_BACKSTOP_MARGIN_MS = 2 * MINUTE;
+const DEFAULT_PROVIDER_TIMEOUT_MS = 120 * 1000;
+
+function leaseMaxAgeMs(platform: string): number {
+  const timeout = providerTimeoutMs(platform, DEFAULT_PROVIDER_TIMEOUT_MS);
+  if (timeout === 0) return Number.POSITIVE_INFINITY;
+  return Math.max(LEASE_BACKSTOP_FLOOR_MS, timeout * 2 + LEASE_BACKSTOP_MARGIN_MS);
+}
 
 function pruneLeases(now: number): void {
   if (leases.size === 0) return;
   for (const [id, lease] of leases) {
-    if (now - lease.createdAt > LEASE_MAX_AGE_MS) leases.delete(id);
+    if (now - lease.createdAt > leaseMaxAgeMs(lease.platform)) leases.delete(id);
   }
 }
 
@@ -192,6 +213,18 @@ function provisionalProviderTokens(platform: string, keyId: number, now: number)
   return total;
 }
 
+// Retention sweep for rate_limit_usage. The only index on the table is
+// idx_rate_limit_usage_lookup(platform, model_id, key_id, kind, created_at_ms),
+// which a bare `created_at_ms <= ?` predicate cannot use — the prune is a full
+// table scan. Running it inside every insert put that scan on the hot request
+// path, so it is throttled: rows are kept for a DAY and every counter query is
+// bounded by its own `created_at_ms > ?` filter, so letting expired rows linger
+// for up to a minute costs nothing but a few stale rows.
+const USAGE_PRUNE_INTERVAL_MS = MINUTE;
+let lastUsagePruneMs = 0;
+
+/** True when the row actually reached the DB. Callers use this to decide
+ *  whether the in-memory windows have to carry the count instead. */
 function recordUsage(
   platform: string,
   modelId: string,
@@ -199,14 +232,21 @@ function recordUsage(
   kind: UsageKind,
   tokens: number,
   now: number,
-) {
-  withDb(db => {
+): boolean {
+  return withDb(db => {
     db.prepare(`
       INSERT INTO rate_limit_usage (platform, model_id, key_id, kind, tokens, created_at_ms)
       VALUES (?, ?, ?, ?, ?, ?)
     `).run(platform, modelId, keyId, kind, tokens, now);
-    db.prepare('DELETE FROM rate_limit_usage WHERE created_at_ms <= ?').run(now - DAY);
-  });
+    // `now < lastUsagePruneMs` covers a clock step backwards (NTP correction,
+    // a suspended host resuming) — without it a jump forward would wedge the
+    // prune off until real time caught up again.
+    if (now - lastUsagePruneMs >= USAGE_PRUNE_INTERVAL_MS || now < lastUsagePruneMs) {
+      lastUsagePruneMs = now;
+      db.prepare('DELETE FROM rate_limit_usage WHERE created_at_ms <= ?').run(now - DAY);
+    }
+    return true;
+  }) ?? false;
 }
 
 function countPersistedRequests(
@@ -335,6 +375,199 @@ export function canUseTokens(
   return true;
 }
 
+// ── Window utilization for the routing guardrail (#899) ──────────────────────
+// Everything above answers a yes/no question on the hot path: may THIS key
+// serve THIS request. The router also needs a graded one — "how much of its
+// window quota has this model already burned" — so it can steer traffic away
+// from a model at 95% of its daily cap before that cap actually rejects
+// anything. See rateWindowHeadroomFactor in scoring.ts for what is done with
+// the number.
+//
+// Cost is the whole design constraint: this runs per chain entry per request,
+// and the naive shape is four counts per model × key. So it is one grouped scan
+// of rate_limit_usage plus one read of api_keys, memoised for a few seconds and
+// shared by every entry of every chain — the same trade getKeyQuotaHeadroom
+// makes in provider-quota.ts. Per-entry work is then pure in-memory arithmetic
+// over the model's own limit columns, which the router already has in hand.
+
+export interface WindowLimits {
+  rpm: number | null;
+  rpd: number | null;
+  tpm: number | null;
+  tpd: number | null;
+}
+
+interface KeyWindowUsage { rpm: number; rpd: number; tpm: number; tpd: number }
+const NO_WINDOW_USAGE: KeyWindowUsage = { rpm: 0, rpd: 0, tpm: 0, tpd: 0 };
+
+interface EligibleKey { id: number; baseUrl: string | null; scope: Set<string> | null }
+
+interface WindowUsageSnapshot {
+  db: unknown;
+  at: number;
+  usage: Map<string, KeyWindowUsage>;
+  keysByPlatform: Map<string, EligibleKey[]>;
+  baseUrlByKeyId: Map<number, string | null>;
+}
+
+/** Utilization moves on the timescale of a rate-limit window, not a request, so
+ *  a few seconds of staleness is invisible to a guardrail while the query count
+ *  drops to ~one per burst. The hard gates above are unaffected — they still
+ *  read live counts, so nothing here can let a request through a real limit. */
+const WINDOW_USAGE_TTL_MS = 5_000;
+
+// The Db handle is part of the cache identity, so reconnecting (tests, a
+// restore) invalidates the snapshot rather than serving another database's
+// numbers.
+let windowUsageSnapshot: WindowUsageSnapshot | null = null;
+
+function usageCacheKey(platform: string, modelId: string, keyId: number): string {
+  return `${platform}\u0000${modelId}\u0000${keyId}`;
+}
+
+function buildWindowUsageSnapshot(now: number): WindowUsageSnapshot | null {
+  return withDb(db => {
+    // One grouped scan replaces four counts per model × key. Same windows the
+    // gates above enforce: a sliding minute for rpm/tpm, a sliding day for
+    // rpd/tpd. Rows older than a day are pruned on write, but the WHERE keeps
+    // this correct even when a prune has not run yet.
+    const rows = db.prepare(`
+      SELECT platform, model_id, key_id,
+             SUM(CASE WHEN kind = 'request' AND created_at_ms > ? THEN 1 ELSE 0 END) AS rpm_used,
+             SUM(CASE WHEN kind = 'request' THEN 1 ELSE 0 END) AS rpd_used,
+             SUM(CASE WHEN kind = 'tokens' AND created_at_ms > ? THEN tokens ELSE 0 END) AS tpm_used,
+             SUM(CASE WHEN kind = 'tokens' THEN tokens ELSE 0 END) AS tpd_used
+        FROM rate_limit_usage
+       WHERE created_at_ms > ?
+       GROUP BY platform, model_id, key_id
+    `).all(now - MINUTE, now - MINUTE, now - DAY) as Array<{
+      platform: string; model_id: string; key_id: number;
+      rpm_used: number; rpd_used: number; tpm_used: number; tpd_used: number;
+    }>;
+
+    const usage = new Map<string, KeyWindowUsage>();
+    for (const r of rows) {
+      usage.set(usageCacheKey(r.platform, r.model_id, r.key_id), {
+        rpm: r.rpm_used, rpd: r.rpd_used, tpm: r.tpm_used, tpd: r.tpd_used,
+      });
+    }
+
+    // Mirror the router's key eligibility (selectKeyForModel): enabled +
+    // healthy/unknown, and the model scope must admit the model. The custom
+    // endpoint check needs base_url for every row, disabled ones included, so
+    // that map is built from the unfiltered read.
+    const keyRows = db.prepare(
+      'SELECT id, platform, base_url, model_scope_json, enabled, status FROM api_keys'
+    ).all() as Array<{
+      id: number; platform: string; base_url: string | null;
+      model_scope_json: string | null; enabled: number; status: string;
+    }>;
+
+    const baseUrlByKeyId = new Map<number, string | null>();
+    const keysByPlatform = new Map<string, EligibleKey[]>();
+    for (const k of keyRows) {
+      baseUrlByKeyId.set(k.id, k.base_url);
+      if (k.enabled !== 1 || (k.status !== 'healthy' && k.status !== 'unknown')) continue;
+      const list = keysByPlatform.get(k.platform) ?? [];
+      list.push({ id: k.id, baseUrl: k.base_url, scope: parseModelScope(k.model_scope_json) });
+      keysByPlatform.set(k.platform, list);
+    }
+
+    return { db, at: now, usage, keysByPlatform, baseUrlByKeyId };
+  }) ?? null;
+}
+
+function getWindowUsageSnapshot(now: number): WindowUsageSnapshot | null {
+  let db;
+  try {
+    db = getDb();
+  } catch {
+    return null;
+  }
+  const cached = windowUsageSnapshot;
+  if (cached && cached.db === db && now - cached.at < WINDOW_USAGE_TTL_MS && now >= cached.at) {
+    return cached;
+  }
+  const built = buildWindowUsageSnapshot(now);
+  windowUsageSnapshot = built;
+  return built;
+}
+
+/** Drop the memoised window snapshot. Tests use it to make a write visible
+ *  immediately; production relies on the TTL. */
+export function invalidateWindowUsage(): void {
+  windowUsageSnapshot = null;
+}
+
+/** The busiest window of one key: the ratio that would reject its next request
+ *  first. A key metered on several windows takes the WORST of them, because the
+ *  binding constraint is what 429s. */
+function keyWindowPressure(usage: KeyWindowUsage, limits: WindowLimits): number {
+  let worst = 0;
+  const ratios: Array<[number, number | null]> = [
+    [usage.rpm, limits.rpm],
+    [usage.rpd, limits.rpd],
+    [usage.tpm, limits.tpm],
+    [usage.tpd, limits.tpd],
+  ];
+  for (const [used, limit] of ratios) {
+    if (limit == null || limit <= 0) continue;
+    const r = used / limit;
+    if (r > worst) worst = r;
+  }
+  return worst;
+}
+
+/**
+ * Share of its binding rate-limit window a model has already consumed, as a
+ * 0..1 fraction (0 idle, 1 exhausted). null = no opinion: the model declares no
+ * window limits, has no routable key to measure, or the database is unreachable.
+ *
+ * Which key's numbers to report matters, and the answer is the same one the
+ * dashboard's usage badge settled on (#921): the guardrail asks "how close is
+ * this model to being unroutable", so it must follow the key the router would
+ * pick NEXT, not the worst key on the account. A platform with one exhausted
+ * key and one idle key routes perfectly well, so we take the ELIGIBLE key with
+ * the MOST headroom.
+ *
+ * In-flight leases are deliberately not counted. They exist to close the
+ * check-then-act race on the hard gates; this is a steering signal averaged over
+ * a whole window, and folding a per-request quantity into a cached snapshot
+ * would buy noise, not accuracy.
+ */
+export function modelWindowUsedFraction(
+  model: { platform: string; modelId: string; keyId?: number | null },
+  limits: WindowLimits,
+  now = Date.now(),
+): number | null {
+  if (limits.rpm == null && limits.rpd == null && limits.tpm == null && limits.tpd == null) return null;
+  const snap = getWindowUsageSnapshot(now);
+  if (!snap) return null;
+
+  const pool = snap.keysByPlatform.get(model.platform);
+  if (!pool || pool.length === 0) return null; // nothing routable → a number would be fiction
+
+  // A custom model belongs to one endpoint; only that endpoint's credentials can
+  // serve it. Legacy rows (key_id NULL) keep the any-key match.
+  const endpointBaseUrl = model.platform === 'custom' && model.keyId != null
+    ? snap.baseUrlByKeyId.get(model.keyId) ?? null
+    : null;
+
+  let best: number | null = null;
+  for (const k of pool) {
+    if (!scopeAllows(k.scope, model.modelId)) continue;
+    if (model.platform === 'custom' && model.keyId != null) {
+      if (endpointBaseUrl == null ? k.id !== model.keyId : k.baseUrl !== endpointBaseUrl) continue;
+    }
+    const usage = snap.usage.get(usageCacheKey(model.platform, model.modelId, k.id)) ?? NO_WINDOW_USAGE;
+    const pressure = keyWindowPressure(usage, limits);
+    if (best === null || pressure < best) best = pressure;
+    if (best === 0) break; // an untouched key is as good as it gets
+  }
+  if (best === null) return null; // every key scoped away from this model
+  return Math.min(1, best);
+}
+
 // ── Provider-wide daily request caps (#162) ──
 // Some providers enforce one daily REQUEST quota across the WHOLE account,
 // shared by every model — not per model. OpenRouter's free tier is the classic
@@ -347,10 +580,17 @@ export function canUseTokens(
 //   PROVIDER_DAILY_REQUEST_CAP_OPENROUTER=50   (set 0 to disable the cap)
 const DEFAULT_PROVIDER_DAILY_REQUEST_CAPS: Record<string, number> = {
   openrouter: 1000,
-  // ModelScope's free tier is 2000 requests/day across the whole account (all
-  // models share it). 1800 leaves margin for validation probes and for drift
+  // ModelScope's free tier moved to magic-grain (魔粒) metering in 2026-08:
+  // ~250 魔粒/day account-wide at ~2 魔粒 per request (observed 2026-08-14)
+  // ≈ 125 requests/day. 100 leaves margin for validation probes and for drift
   // between our ledger and the provider's own daily boundary (#581).
-  modelscope: 1800,
+  modelscope: 100,
+  // Requesty's free tier is 200 requests/day per account, shared by every free
+  // model (requesty.ai/free-models, no card). The catalog rows each carry
+  // rpd 200, so without this gate the router could spend 200 per model. 180
+  // leaves the same margin as ModelScope for cooldown probes and drift from
+  // Requesty's own daily reset.
+  requesty: 180,
 };
 
 const DEFAULT_PROVIDER_DAILY_TOKEN_CAPS: Record<string, number> = {
@@ -368,6 +608,9 @@ const DEFAULT_PROVIDER_DAILY_TOKEN_CAPS: Record<string, number> = {
 // entirely — so it keeps dispatching and eats real 429s.
 const DEFAULT_PROVIDER_MINUTE_REQUEST_CAPS: Record<string, number> = {
   nvidia: 40,
+  // APINex Free: 5 requests/minute per key shared across every model
+  // (apinex.bond/api/public/rate-limits `rpmFree`), not 5 per model.
+  apinex: 5,
 };
 
 export function getProviderDailyRequestCap(platform: string): number | null {
@@ -572,16 +815,38 @@ export function canUseProviderTokens(
   return used + providerBilledTokens(platform, modelId, estimatedTokens) <= cap;
 }
 
+// ── Degraded-mode memory windows ─────────────────────────────────────────────
+// The in-memory windows are a FALLBACK for the persisted counters: requestCount
+// / tokenCount / providerDailyRequestCount all prefer the DB and only consult
+// memory when the DB refuses to answer. So on a healthy server nothing ever
+// reads these arrays — and pruning happens only on the read path, which means
+// nothing ever trimmed them either: every recorded request leaked one timestamp
+// (and one {ts, tokens} object) for the lifetime of the process.
+//
+// Record in memory only when the persisted write actually failed, and prune the
+// window as we push so a long DB outage cannot grow it past its own width
+// either. Degraded-mode behavior is unchanged: the same timestamps land in the
+// same windows whenever the DB is the one that could not record them.
+function pushMemoryRequest(key: string, windowMs: number, now: number) {
+  const w = getWindow(key);
+  w.timestamps = pruneTimestamps(w.timestamps, windowMs, now);
+  w.timestamps.push(now);
+}
+
+function pushMemoryTokens(key: string, windowMs: number, now: number, tokens: number) {
+  const w = getWindow(key);
+  w.tokenTimestamps = w.tokenTimestamps.filter(t => t.ts > now - windowMs);
+  w.tokenTimestamps.push({ ts: now, tokens });
+}
+
 export function recordRequest(platform: string, modelId: string, keyId: number) {
   const now = Date.now();
 
-  const rpmKey = `${platform}:${modelId}:${keyId}:rpm`;
-  getWindow(rpmKey).timestamps.push(now);
+  if (!recordUsage(platform, modelId, keyId, 'request', 0, now)) {
+    pushMemoryRequest(`${platform}:${modelId}:${keyId}:rpm`, MINUTE, now);
+    pushMemoryRequest(`${platform}:${modelId}:${keyId}:rpd`, DAY, now);
+  }
 
-  const rpdKey = `${platform}:${modelId}:${keyId}:rpd`;
-  getWindow(rpdKey).timestamps.push(now);
-
-  recordUsage(platform, modelId, keyId, 'request', 0, now);
   clearNullLimitHits(platform, modelId, keyId);
   clearCooldownHits(platform, modelId, keyId);
 }
@@ -594,13 +859,10 @@ export function recordTokens(
 ) {
   const now = Date.now();
 
-  const tpmKey = `${platform}:${modelId}:${keyId}:tpm`;
-  getWindow(tpmKey).tokenTimestamps.push({ ts: now, tokens });
-
-  const tpdKey = `${platform}:${modelId}:${keyId}:tpd`;
-  getWindow(tpdKey).tokenTimestamps.push({ ts: now, tokens });
-
-  recordUsage(platform, modelId, keyId, 'tokens', tokens, now);
+  if (!recordUsage(platform, modelId, keyId, 'tokens', tokens, now)) {
+    pushMemoryTokens(`${platform}:${modelId}:${keyId}:tpm`, MINUTE, now, tokens);
+    pushMemoryTokens(`${platform}:${modelId}:${keyId}:tpd`, DAY, now, tokens);
+  }
 }
 
 // Cooldown: when a provider returns 429, block that model+key for a period
@@ -619,7 +881,9 @@ const cooldowns = new Map<string, number>(); // key -> expiry timestamp
 //                     no evidence the account was topped up, so never probed.
 //   'tier'          — 403 model-not-on-tier. Same reasoning: the key validates
 //                     fine while the model stays gated, so never probed.
-export type CooldownSource = 'heuristic' | 'authoritative' | 'credit' | 'tier';
+//   'checkin'       — APINex daily website check-in. Operator-resumable, but
+//                     never allowed to overwrite a provider-confirmed hold.
+export type CooldownSource = 'heuristic' | 'authoritative' | 'credit' | 'tier' | 'checkin';
 
 // Escalating cooldown: track hits per key over a rolling 24h window so a
 // daily-quota exhaustion (OpenRouter free: 50/day, Cohere free: 33/day, etc.)
@@ -642,6 +906,50 @@ const COOLDOWN_DURATIONS = [
   DAY,          // 4th and beyond
 ];
 
+// ── Operator ceiling on automatic cooldowns (#952, #1049) ────────────────────
+// The ladder above and the day-long 402/403 benches below assume a provider
+// whose failures mean what they say. Relay endpoints often don't: a "busy" or
+// "insufficient balance" blip clears in minutes, yet a handful of them per key
+// walked every key+model pair of a pool onto a 24h bench with no way back but
+// the per-key reset button. `routing_cooldown_ceiling_ms` caps how long OUR
+// guesses may bench a route. It never shortens a provider-stated retry time
+// (Retry-After, daily-quota reset): those are facts, and re-hammering a
+// provider that told us when to come back would only burn quota. Unset =
+// unchanged behaviour (the ladder tops out at a day).
+export const COOLDOWN_CEILING_KEY = 'routing_cooldown_ceiling_ms';
+export const MIN_COOLDOWN_CEILING_MS = MINUTE;
+export const MAX_COOLDOWN_CEILING_MS = DAY;
+
+/** The configured ceiling in ms, or null when unset/invalid (no cap). Read
+ *  through a try/catch like every other DB touch in this module so a failure
+ *  before the DB is ready degrades to "no cap" instead of throwing mid-route. */
+export function getCooldownCeilingMs(): number | null {
+  let raw: string | undefined;
+  try { raw = getSetting(COOLDOWN_CEILING_KEY); } catch { return null; }
+  if (raw === undefined || raw.trim() === '') return null;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < MIN_COOLDOWN_CEILING_MS || n > MAX_COOLDOWN_CEILING_MS) return null;
+  return n;
+}
+
+/** null clears the ceiling (back to the uncapped ladder). */
+export function setCooldownCeilingMs(value: number | null): void {
+  if (value === null) {
+    getDb().prepare('DELETE FROM settings WHERE key = ?').run(COOLDOWN_CEILING_KEY);
+    return;
+  }
+  if (!Number.isInteger(value) || value < MIN_COOLDOWN_CEILING_MS || value > MAX_COOLDOWN_CEILING_MS) {
+    throw new Error(`cooldown ceiling must be an integer between ${MIN_COOLDOWN_CEILING_MS} and ${MAX_COOLDOWN_CEILING_MS} ms`);
+  }
+  setSetting(COOLDOWN_CEILING_KEY, String(value));
+}
+
+/** Apply the operator ceiling to one of OUR heuristic bench durations. */
+export function capCooldownMs(durationMs: number): number {
+  const ceiling = getCooldownCeilingMs();
+  return ceiling === null ? durationMs : Math.min(durationMs, ceiling);
+}
+
 export function getNextCooldownDuration(platform: string, modelId: string, keyId: number): number {
   const key = `${platform}:${modelId}:${keyId}`;
   const now = Date.now();
@@ -649,7 +957,7 @@ export function getNextCooldownDuration(platform: string, modelId: string, keyId
   hits.push(now);
   cooldownHits.set(key, hits);
   const idx = Math.min(hits.length - 1, COOLDOWN_DURATIONS.length - 1);
-  return COOLDOWN_DURATIONS[idx]!;
+  return capCooldownMs(COOLDOWN_DURATIONS[idx]!);
 }
 
 function clearCooldownHits(platform: string, modelId: string, keyId: number): void {
@@ -659,12 +967,28 @@ function clearCooldownHits(platform: string, modelId: string, keyId: number): vo
 // Short cooldown for a transient (per-minute) 429 — recovers within ~one window.
 const TRANSIENT_COOLDOWN_MS = 90 * 1000;
 
+// Ceiling for the null-limits escalation path. A provider that publishes no
+// RPD/TPD gives us no counter to check, so "daily-exhausted" there is inferred
+// from repeated 429s alone — and per-minute jitter under load looks exactly the
+// same as a spent daily quota. Letting that guess climb the full ladder means a
+// short burst of RPM 429s can quarantine a model+key for 24h with nothing able
+// to contradict it (a benched route serves no request, so no success arrives to
+// clear the counter). Cap the guess at the ladder's 10-minute step; a genuinely
+// dead route just re-benches every 10 minutes instead of hammering the 90s loop.
+// Real RPD/TPD exhaustion is measured, not guessed, and keeps the full ladder.
+const UNKNOWN_LIMIT_MAX_COOLDOWN_MS = 10 * MINUTE;
+
 // Long cooldown for a 402 Payment Required (provider/key out of credits). Unlike
 // a 429, this won't clear on the next minute/day window — it needs a top-up or
 // billing reset. Bench the model+key for a full day so the router fails over to
 // other providers instead of re-hammering a dead key every retry. Re-escalates
 // on the next 402 after expiry if still unpaid; a restart re-benches on first hit.
 export const PAYMENT_REQUIRED_COOLDOWN_MS = DAY;
+
+/** The 402 bench with the operator ceiling applied (#952). */
+export function getPaymentRequiredCooldownMs(): number {
+  return capCooldownMs(PAYMENT_REQUIRED_COOLDOWN_MS);
+}
 
 // Long cooldown for a 403 Forbidden on a key that already passed validateKey
 // (so it is not a dead key — the health checker disables those). A request-time
@@ -674,12 +998,18 @@ export const PAYMENT_REQUIRED_COOLDOWN_MS = DAY;
 // the router fail over to a model the key can actually serve. See issue #256.
 export const MODEL_FORBIDDEN_COOLDOWN_MS = DAY;
 
+/** The 403 tier bench with the operator ceiling applied (#952). */
+export function getModelForbiddenCooldownMs(): number {
+  return capCooldownMs(MODEL_FORBIDDEN_COOLDOWN_MS);
+}
+
 // When RPD/TPD limits are NULL (provider's published daily quota is unknown or
 // not yet seeded — common for ollama, cloudflare, nvidia, huggingface, mistral,
 // kilo, llm7, pollinations), we cannot check a counter against a cap. Fall back
 // to a hit-count heuristic: after 2+ 429s within this rolling window, treat as
-// "effectively daily-exhausted" and enter the standard escalation ladder at
-// the same step the documented-RPD path would. Without this, these providers
+// "effectively daily-exhausted" and escalate — but only as far as
+// UNKNOWN_LIMIT_MAX_COOLDOWN_MS, since the verdict is a guess. Without this,
+// these providers
 // stay stuck at TRANSIENT_COOLDOWN_MS forever even when every request is a
 // 429 (observed in production: ollama 130× 429s in 1h with all 90s cooldowns
 // expired before the next request). Cheaper than waiting for the operator to
@@ -841,9 +1171,16 @@ export function getCooldownDecisionForLimit(
     heuristicallyExhausted =
       recentHitCount(platform, modelId, keyId, now) >= NULL_LIMIT_HIT_THRESHOLD;
   }
-  const base = (rpdExhausted || tpdExhausted || heuristicallyExhausted)
-    ? getNextCooldownDuration(platform, modelId, keyId)
-    : TRANSIENT_COOLDOWN_MS;
+  const dailyExhausted = rpdExhausted || tpdExhausted;
+  let base = TRANSIENT_COOLDOWN_MS;
+  if (dailyExhausted || heuristicallyExhausted) {
+    // The ladder step is taken either way, so a route whose real limits get
+    // seeded (or learned) later resumes escalating where it left off rather
+    // than restarting at 2 minutes.
+    base = getNextCooldownDuration(platform, modelId, keyId);
+    // Guessed exhaustion (no published RPD/TPD) never benches past the cap.
+    if (!dailyExhausted) base = Math.min(base, UNKNOWN_LIMIT_MAX_COOLDOWN_MS);
+  }
   // Honor an upstream Retry-After as a floor: never bench shorter than our own
   // heuristic, but extend (capped at a day) when the provider explicitly asks
   // to wait longer than we otherwise would.
@@ -877,16 +1214,30 @@ function persistCooldown(
   expiresAtMs: number,
   source: CooldownSource,
   setAtMs: number,
-) {
-  withDb(db => {
-    db.prepare(`
+): boolean | undefined {
+  // Same shape as the check-in guard. An expired row is free to replace. An
+  // unexpired row is replaced only when the new bench is at least as long, and
+  // a heuristic guess must not take over authoritative, credit or tier
+  // provenance (#1877). A missing row is not a hold: callers that delete the
+  // row (and the check-in path, which has its own statement) still insert.
+  return withDb(db => {
+    const result = db.prepare(`
       INSERT INTO rate_limit_cooldowns (platform, model_id, key_id, expires_at_ms, source, set_at_ms)
       VALUES (?, ?, ?, ?, ?, ?)
-      ON CONFLICT(platform, model_id, key_id)
-      DO UPDATE SET expires_at_ms = excluded.expires_at_ms,
-                    source = excluded.source,
-                    set_at_ms = excluded.set_at_ms
+      ON CONFLICT(platform, model_id, key_id) DO UPDATE SET
+        expires_at_ms = excluded.expires_at_ms,
+        source = excluded.source,
+        set_at_ms = excluded.set_at_ms
+      WHERE rate_limit_cooldowns.expires_at_ms <= excluded.set_at_ms
+         OR (
+           excluded.expires_at_ms >= rate_limit_cooldowns.expires_at_ms
+           AND (
+             excluded.source != 'heuristic'
+             OR rate_limit_cooldowns.source IN ('heuristic', 'checkin')
+           )
+         )
     `).run(platform, modelId, keyId, expiresAtMs, source, setAtMs);
+    return Number(result.changes ?? 0) > 0;
   });
 }
 
@@ -901,6 +1252,29 @@ function clearPersistedCooldown(platform: string, modelId: string, keyId: number
   });
 }
 
+/**
+ * Delete every already-expired cooldown, on disk and in memory, and return how
+ * many rows went. Expiry is otherwise purely lazy: isOnCooldown drops a row only
+ * when something asks about that exact (platform, model, key), so a row whose
+ * model was retired, whose key was deleted, or that simply outlived a process
+ * that had every route benched is never collected — the table only grows, and
+ * every cooldown query (status rollups, the probe scan, penalty inspector) pays
+ * for the dead rows. Called once at boot (index.ts) so a restart starts clean.
+ */
+export function cleanupExpiredCooldowns(now = Date.now()): number {
+  const cleared = withDb(db => {
+    const result = db.prepare('DELETE FROM rate_limit_cooldowns WHERE expires_at_ms <= ?').run(now);
+    return Number(result.changes ?? 0);
+  }) ?? 0;
+
+  // Only the expired entries: this is a sweep, not clearCooldownsForKey — an
+  // active bench must survive it.
+  for (const [key, expiry] of [...cooldowns]) {
+    if (expiry <= now) cooldowns.delete(key);
+  }
+  return cleared;
+}
+
 export function setCooldown(
   platform: string,
   modelId: string,
@@ -911,8 +1285,48 @@ export function setCooldown(
   const key = `${platform}:${modelId}:${keyId}:cooldown`;
   const now = Date.now();
   const expiresAtMs = now + durationMs;
-  cooldowns.set(key, expiresAtMs);
-  persistCooldown(platform, modelId, keyId, expiresAtMs, source, now);
+  if (source === 'checkin') {
+    // The account-wide check-in bench also visits sibling routes that may
+    // already have real credit, tier or Retry-After holds. Preserve their
+    // provenance AND expiry, otherwise "Resume key" would clear those facts.
+    // Write and check atomically; if persistence fails, do not relabel an
+    // in-memory hold whose source we cannot establish.
+    const written = withDb(db => db.transaction(() => {
+      const stored = db.prepare(`
+        SELECT 1 FROM rate_limit_cooldowns
+         WHERE platform = ? AND model_id = ? AND key_id = ?
+      `).get(platform, modelId, keyId);
+      if (!stored && (cooldowns.get(key) ?? 0) > now) return false;
+      const result = db.prepare(`
+        INSERT INTO rate_limit_cooldowns (platform, model_id, key_id, expires_at_ms, source, set_at_ms)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(platform, model_id, key_id) DO UPDATE SET
+          expires_at_ms = excluded.expires_at_ms,
+          source = excluded.source,
+          set_at_ms = excluded.set_at_ms
+        WHERE rate_limit_cooldowns.expires_at_ms <= excluded.set_at_ms
+           OR rate_limit_cooldowns.source IN ('heuristic', 'checkin')
+      `).run(platform, modelId, keyId, expiresAtMs, source, now);
+      return Number(result.changes ?? 0) > 0;
+    })());
+    if (written) cooldowns.set(key, expiresAtMs);
+    return;
+  }
+  // Never shorten an unexpired bench, and never let a heuristic guess replace
+  // an authoritative, credit or tier hold (#1877). Update memory only when
+  // the row accepted the write. If the database is down, keep any longer
+  // in-memory hold and do not let a heuristic relabel it; a fresh bench with
+  // nothing held still lands in memory so routing backs off without the row.
+  const written = persistCooldown(platform, modelId, keyId, expiresAtMs, source, now);
+  if (written) {
+    cooldowns.set(key, expiresAtMs);
+    return;
+  }
+  if (written === undefined) {
+    const current = cooldowns.get(key) ?? 0;
+    if (current > now && (expiresAtMs <= current || source === 'heuristic')) return;
+    cooldowns.set(key, expiresAtMs);
+  }
 }
 
 export function isOnCooldown(platform: string, modelId: string, keyId: number): boolean {
@@ -938,7 +1352,19 @@ export function isOnCooldown(platform: string, modelId: string, keyId: number): 
   return true;
 }
 
+/** Why an active model/key is benched. Used only after the existing cooldown gate rejects a route. */
+export function getCooldownSource(platform: string, modelId: string, keyId: number): CooldownSource | null {
+  return withDb(db => {
+    const row = db.prepare(`
+      SELECT source FROM rate_limit_cooldowns
+       WHERE platform = ? AND model_id = ? AND key_id = ? AND expires_at_ms > ?
+    `).get(platform, modelId, keyId, Date.now()) as { source: CooldownSource } | undefined;
+    return row?.source ?? null;
+  }) ?? null;
+}
+
 export interface ActiveCooldown {
+  source: CooldownSource;
   platform: string;
   modelId: string;
   keyId: number;
@@ -964,16 +1390,17 @@ export function getActiveCooldownsForKeys(
 
   const placeholders = unique.map(() => '?').join(', ');
   const rows = withDb(db => db.prepare(`
-    SELECT platform, model_id, key_id, expires_at_ms
+    SELECT platform, model_id, key_id, expires_at_ms, source
       FROM rate_limit_cooldowns
      WHERE expires_at_ms > ?
        AND key_id IN (${placeholders})
      ORDER BY expires_at_ms ASC
-  `).all(now, ...unique) as { platform: string; model_id: string; key_id: number; expires_at_ms: number }[]) ?? [];
+  `).all(now, ...unique) as { platform: string; model_id: string; key_id: number; expires_at_ms: number; source: CooldownSource }[]) ?? [];
 
   for (const row of rows) {
     const list = grouped.get(row.key_id) ?? [];
     list.push({
+      source: row.source,
       platform: row.platform,
       modelId: row.model_id,
       keyId: row.key_id,
@@ -1012,6 +1439,60 @@ export function clearCooldownsForKey(keyId: number): number {
     }
   }
 
+  return Math.max(cleared, memoryCleared);
+}
+
+/**
+ * Remove only APINex daily website-check-in cooldowns for a key.
+ * The existing all-sources clear remains available to operators; this scoped
+ * recovery must not lift credit, tier, or provider-confirmed rate limits.
+ * Read the persisted source before touching in-memory state, so an unknown
+ * source is never cleared optimistically when the database is unavailable.
+ */
+export function clearApinexCheckinCooldownsForKey(keyId: number): number {
+  if (!Number.isInteger(keyId)) return 0;
+
+  const removed = withDb(db => db.transaction(() => {
+    const rows = db.prepare(`
+      SELECT model_id FROM rate_limit_cooldowns
+       WHERE platform = 'apinex' AND key_id = ? AND source = 'checkin'
+    `).all(keyId) as { model_id: string }[];
+
+    const result = db.prepare(`
+      DELETE FROM rate_limit_cooldowns
+       WHERE platform = 'apinex' AND key_id = ? AND source = 'checkin'
+    `).run(keyId);
+    return { modelIds: rows.map(row => row.model_id), count: Number(result.changes ?? 0) };
+  })());
+
+  if (!removed) return 0;
+  for (const modelId of removed.modelIds) {
+    const key = `apinex:${modelId}:${keyId}`;
+    cooldowns.delete(`${key}:cooldown`);
+    cooldownHits.delete(key);
+  }
+  return removed.count;
+}
+
+/**
+ * Drop EVERY cooldown (all keys, all models), the escalation-ladder counters
+ * and the null-limits hit windows — the "my whole pool is stuck" escape hatch
+ * (#952). Returns how many active benches were lifted. Penalties and the
+ * model-failure windows live elsewhere; services/penalty-inspector.ts
+ * composes all three into one clear.
+ */
+export function clearAllCooldowns(now = Date.now()): number {
+  const cleared = withDb(db => {
+    const result = db.prepare('DELETE FROM rate_limit_cooldowns WHERE expires_at_ms > ?').run(now);
+    // Expired rows are dead weight either way; sweep them in the same pass.
+    db.prepare('DELETE FROM rate_limit_cooldowns WHERE expires_at_ms <= ?').run(now);
+    return Number(result.changes ?? 0);
+  }) ?? 0;
+  let memoryCleared = 0;
+  for (const expiry of cooldowns.values()) if (expiry > now) memoryCleared++;
+  cooldowns.clear();
+  cooldownHits.clear();
+  nullLimitHits.clear();
   return Math.max(cleared, memoryCleared);
 }
 
@@ -1103,14 +1584,22 @@ export function getRateLimitStatus(
 // stop us BEFORE the next 413 instead of re-discovering it on every request.
 // (Fork-validated: andersmmg's updateLimitsFromError parses the same Groq shape.)
 
-export type LearnedLimitKind = 'tpm' | 'tpd' | 'rpm' | 'rpd';
+// 'itpm' / 'otpm' are the directional per-minute limits some Groq orgs carry
+// on top of the combined TPM: "input tokens per minute (ITPM)" counts prompt
+// tokens only, "output tokens per minute (OTPM)" counts expected completion
+// tokens only.
+export type LearnedLimitKind = 'tpm' | 'itpm' | 'otpm' | 'tpd' | 'rpm' | 'rpd';
 export interface LearnedLimit { kind: LearnedLimitKind; limit: number; }
 
 // Order matters: check the per-DAY axes before per-MINUTE so "tokens per day"
-// isn't shadowed by the "tpm" word-boundary alternative, and tokens before
-// requests so a body mentioning both lands on the more specific token ceiling.
+// isn't shadowed by the "tpm" word-boundary alternative, the directional
+// ITPM/OTPM axes before the combined TPM so "output tokens per minute" isn't
+// read as TPM, and tokens before requests so a body mentioning both lands on
+// the more specific token ceiling.
 const LIMIT_AXIS_PATTERNS: Array<{ kind: LearnedLimitKind; re: RegExp }> = [
   { kind: 'tpd', re: /tokens?\s*per\s*day|\btpd\b/i },
+  { kind: 'otpm', re: /output\s+tokens?\s*per\s*min(?:ute)?|\botpm\b/i },
+  { kind: 'itpm', re: /input\s+tokens?\s*per\s*min(?:ute)?|\bitpm\b/i },
   { kind: 'tpm', re: /tokens?\s*per\s*min(?:ute)?|\btpm\b/i },
   { kind: 'rpd', re: /requests?\s*per\s*day|\brpd\b/i },
   { kind: 'rpm', re: /requests?\s*per\s*min(?:ute)?|\brpm\b/i },
@@ -1136,8 +1625,15 @@ export function parseProviderLimit(message: string | undefined | null): LearnedL
 
 // Whitelisted column names — the only values ever interpolated into the UPDATE
 // below, so there is no injection surface despite the template literal.
-const LIMIT_COLUMN: Record<LearnedLimitKind, string> = {
-  tpm: 'tpm_limit', tpd: 'tpd_limit', rpm: 'rpm_limit', rpd: 'rpd_limit',
+// The router's tpm_limit gate scores input estimate + output reserve, so an
+// ITPM ceiling is a safe (slightly conservative) bound for it. An OTPM ceiling
+// has no column: it bounds the completion alone, and writing it into tpm_limit
+// would size out every request whose PROMPT exceeds it — one OTPM 1000
+// rejection permanently capped a 7000-ITPM Groq model at 1000 tokens. The
+// rejected request is already skipped for this model (context-too-large path),
+// which is all an OTPM rejection calls for.
+const LIMIT_COLUMN: Record<LearnedLimitKind, string | null> = {
+  tpm: 'tpm_limit', itpm: 'tpm_limit', otpm: null, tpd: 'tpd_limit', rpm: 'rpm_limit', rpd: 'rpd_limit',
 };
 
 /**
@@ -1152,10 +1648,93 @@ export function learnLimitFromError(modelDbId: number, err: { message?: string }
   const parsed = parseProviderLimit(err?.message);
   if (!parsed) return null;
   const col = LIMIT_COLUMN[parsed.kind];
+  if (col == null) return null;
   const result = withDb(db =>
     db.prepare(
       `UPDATE models SET ${col} = ? WHERE id = ? AND (${col} IS NULL OR ${col} > ?)`,
     ).run(parsed.limit, modelDbId, parsed.limit),
   );
   return result && result.changes > 0 ? parsed : null;
+}
+
+// ── Learning real context windows from context-length rejections (#1479) ──
+// The catalog's context_window is the model's advertised window, but a relay
+// can route to an endpoint with a smaller one. Observed live: OpenRouter's
+// nvidia/nemotron-3-super-120b-a12b:free passed the pre-dispatch size gate and
+// then answered "This endpoint's maximum context length is 262144 tokens".
+// Without learning that ceiling, every later oversized request dispatches to
+// the same endpoint and fails the same way.
+//
+// Each pattern is anchored on a context-window phrase from a real provider
+// body, so a token count elsewhere in the message (the requested size, an
+// output budget) is never read as the window.
+const CONTEXT_WINDOW_PATTERNS: RegExp[] = [
+  // OpenAI / OpenRouter / vLLM / DeepSeek: "maximum context length is 262144 tokens"
+  /maximum context length (?:is|of)\s+([\d,]+)/i,
+  // Mistral: "too large for model with 131072 maximum context length"
+  /([\d,]+)\s+maximum context length/i,
+  // Anthropic: "prompt is too long: 210000 tokens > 200000 maximum"
+  /prompt is too long:\s*[\d,]+\s*tokens\s*>\s*([\d,]+)\s*maximum/i,
+  // Google: "exceeds the maximum number of tokens allowed (1048576)"
+  /exceeds the maximum number of tokens allowed\s*\(([\d,]+)\)/i,
+];
+// A window below this is almost certainly a misread, and a wrong low value
+// would size the model out of nearly every request until the next catalog sync.
+export const MIN_LEARNED_CONTEXT_WINDOW = 1024;
+
+// Share of a refused request's size recorded as the window when the provider
+// names none. Below 1 so the next request of the same size is sized out too,
+// even though the token estimate is approximate.
+const UNKNOWN_WINDOW_FRACTION = 0.9;
+// Per-minute / per-day wording marks a throughput ceiling, not a window.
+const THROUGHPUT_REJECTION = /per (minute|day)|\btp[md]\b|rate.?limit/i;
+
+function windowFromRefusedSize(message: string | undefined | null, requestTokens: number | undefined): number | null {
+  if (requestTokens == null || !Number.isFinite(requestTokens)) return null;
+  if (message && THROUGHPUT_REJECTION.test(message)) return null;
+  const window = Math.floor(requestTokens * UNKNOWN_WINDOW_FRACTION);
+  return window >= MIN_LEARNED_CONTEXT_WINDOW ? window : null;
+}
+
+/** The context window a provider names when it rejects a prompt as too long,
+ *  or null when the message names none. */
+export function parseProviderContextWindow(message: string | undefined | null): number | null {
+  if (!message) return null;
+  for (const re of CONTEXT_WINDOW_PATTERNS) {
+    const m = message.match(re);
+    if (!m) continue;
+    const window = Number(m[1]!.replace(/,/g, ''));
+    if (Number.isFinite(window) && window >= MIN_LEARNED_CONTEXT_WINDOW) return window;
+  }
+  return null;
+}
+
+/**
+ * Persist a provider-reported context window onto the model row, with the same
+ * only-more-conservative rule as learnLimitFromError: fill an unknown window
+ * or lower one that was too high, never raise it. The router's context gates
+ * then size the model out of prompts it cannot hold before they dispatch.
+ * Returns the learned window when the row changed, else null.
+ *
+ * When the rejection names no window (BazaarLink: "This request is too large
+ * for a free tier", #1717) but the caller knows the size of the request that
+ * was refused, the window is learned as UNKNOWN_WINDOW_FRACTION of that size:
+ * the model provably cannot hold it, so later requests that big route
+ * elsewhere instead of being re-shipped to it. Throughput rejections (Groq's
+ * per-minute "Request too large ... TPM") are a tpm_limit, not a window, and
+ * are left to learnLimitFromError.
+ */
+export function learnContextWindowFromError(
+  modelDbId: number,
+  err: { message?: string },
+  requestTokens?: number,
+): number | null {
+  const window = parseProviderContextWindow(err?.message) ?? windowFromRefusedSize(err?.message, requestTokens);
+  if (window == null) return null;
+  const result = withDb(db =>
+    db.prepare(
+      'UPDATE models SET context_window = ? WHERE id = ? AND (context_window IS NULL OR context_window > ?)',
+    ).run(window, modelDbId, window),
+  );
+  return result && result.changes > 0 ? window : null;
 }

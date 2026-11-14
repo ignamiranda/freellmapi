@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { CheckCircle2, ExternalLink } from 'lucide-react'
+import { CheckCircle2, ExternalLink, Globe } from 'lucide-react'
 import { apiFetch } from '@/lib/api'
 import { useI18n } from '@/i18n'
 import { PageHeader } from '@/components/page-header'
@@ -40,7 +40,22 @@ const analyticsIds: Record<string, string> = {
   roo: 'roo',
   kilo: 'kilo-code',
   crush: 'crush',
+  dsh: 'deepseek-harness',
+  mimo: 'mimo-code',
+  atomcode: 'atomcode',
+  openclaw: 'openclaw',
+  hermes: 'hermes-agent',
+  pi: 'pi',
+  reasonix: 'reasonix',
+  zcode: 'zcode',
   cursor: 'cursor',
+}
+
+// Agents whose built-in web search tool the gateway serves from the search
+// keys (#1174): Claude Code's WebSearch and Codex's web_search.
+const WEB_SEARCH_TOOL_KEYS: Record<string, string> = {
+  claude: 'search.agentsBadgeClaude',
+  codex: 'search.agentsBadgeCodex',
 }
 
 function masked(value: string): string {
@@ -112,13 +127,21 @@ export default function AgentsPage() {
           // locale-independent.
           const realConnection = `BASE_URL=${endpoint}\nAPI_KEY=${keyData?.apiKey ?? '<unified-key>'}`
           const shownConnection = `BASE_URL=${endpoint}\nAPI_KEY=${shownKey}`
+          // What the tool actually is, in one plain sentence. `t` echoes the
+          // key back when neither the active locale nor English defines it, so
+          // a catalog entry added ahead of its copy falls back to the wire
+          // details rather than printing a dotted key at the reader.
+          const descriptionKey = `agents.descriptions.${tool.id}`
+          const description = t(descriptionKey)
           return (
             <Card key={tool.id} size="sm">
               <CardHeader>
                 <AgentIcon id={tool.id} name={tool.name} className="mb-1.5" />
                 <CardTitle>{tool.name}</CardTitle>
                 <CardDescription className="text-xs">
-                  {tool.protocol} · {tool.baseUrlSupport}
+                  {description === descriptionKey
+                    ? `${tool.protocol} · ${tool.baseUrlSupport}`
+                    : description}
                 </CardDescription>
                 <CardAction>
                   {traffic && (
@@ -130,6 +153,15 @@ export default function AgentsPage() {
                 </CardAction>
               </CardHeader>
               <CardContent className="flex flex-1 flex-col gap-4">
+                {WEB_SEARCH_TOOL_KEYS[tool.id] && (
+                  <Badge
+                    variant="outline"
+                    className="h-auto w-fit whitespace-normal border-sky-600/30 py-0.5 text-[11px] text-sky-700 dark:text-sky-300"
+                  >
+                    <Globe />
+                    {t(WEB_SEARCH_TOOL_KEYS[tool.id])}
+                  </Badge>
+                )}
                 <div>
                   <p className="text-xs font-medium">{t('agents.setupLabel')}</p>
                   <p className="mt-0.5 text-xs text-muted-foreground">

@@ -159,6 +159,22 @@ function getEncryptionKey(): Buffer {
   return cachedKey;
 }
 
+/**
+ * A short, non-reversible identifier for the key currently in use.
+ *
+ * Database dumps record it in their header so a restore can tell, before it
+ * touches a row, whether the api_keys ciphertext in the file was written under
+ * this key. sha256 truncated to 64 bits: enough to catch a different key,
+ * nowhere near enough to help recover the key itself, and safe to show in an
+ * error message or write to a file an operator emails around.
+ *
+ * Returns null before initEncryptionKey() has run.
+ */
+export function encryptionKeyFingerprint(): string | null {
+  if (!cachedKey) return null;
+  return `sha256:${crypto.createHash('sha256').update(cachedKey).digest('hex').slice(0, 16)}`;
+}
+
 export function isEncryptionKeyInitialized(): boolean {
   return cachedKey !== null;
 }
@@ -195,7 +211,56 @@ export function decrypt(encrypted: string, iv: string, authTag: string): string 
   return decrypted;
 }
 
+/**
+ * Whether the loaded key can open the secrets already stored in this database.
+ *
+ * A key file that exists but no longer matches the ciphertext is a silent
+ * disaster: every `api_keys` row fails GCM authentication, so the health checks
+ * report one platform at a time as broken with "Unsupported state or unable to
+ * authenticate data", and the router ends up with no usable key. Nothing in that
+ * output says the key file is the problem. Probing one row at boot turns the
+ * whole class into a single accurate diagnosis.
+ *
+ * The mismatch is easy to reach: appdata is portable, so copying a database
+ * between installs while keeping the older `.encryption-key` (or restoring from
+ * a backup that carries its own) produces exactly this state.
+ *
+ * Returns null when there is nothing to check: no key init yet, no `api_keys`
+ * table, or no stored secret.
+ */
+export function probeStoredSecrets(db: Db): boolean | null {
+  let row: { encrypted: string; iv: string; auth_tag: string } | undefined;
+  try {
+    row = db.prepare(
+      'SELECT encrypted_key AS encrypted, iv, auth_tag FROM api_keys WHERE length(encrypted_key) > 0 LIMIT 1',
+    ).get() as typeof row;
+  } catch {
+    return null;
+  }
+  if (!row) return null;
+  try {
+    decrypt(row.encrypted, row.iv, row.auth_tag);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// A masked key is display-only — it feeds the `maskedKey` field every key,
+// media, embedding and client-profile route hands to the dashboard — so it must
+// never be enough to reconstruct the secret. The old short-key branch was
+// `'****' + key.slice(-4)`, and slice(-4) keeps the last four characters no
+// matter how short the input is: a 4-character key was echoed back IN FULL, and
+// a 5-character key gave away 4 of its 5 characters. Short keys are not
+// hypothetical — proxy credentials, self-hosted Ollama tokens and local dev
+// keys all land here.
+//
+// So reveal nothing at all below 5 characters, and at most the last TWO up to
+// 8: enough tail to tell two rows apart in the UI, not enough to be a
+// meaningful share of the secret. Long keys keep the familiar prefix+suffix
+// form, where 8 revealed characters out of 20+ is a fixed, small fraction.
 export function maskKey(key: string): string {
-  if (key.length <= 8) return '****' + key.slice(-4);
+  if (key.length < 5) return '****';
+  if (key.length <= 8) return '****' + key.slice(-2);
   return key.slice(0, 4) + '...' + key.slice(-4);
 }

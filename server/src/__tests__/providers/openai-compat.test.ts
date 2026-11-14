@@ -1,5 +1,10 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { OpenAICompatProvider } from '../../providers/openai-compat.js';
+﻿import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import dns from 'node:dns';
+import { OpenAICompatProvider, inBandCreditsError } from '../../providers/openai-compat.js';
+import { stubPublicDns } from '../helpers/dns.js';
+
+// Fake relay hosts must resolve for the URL guard (#1875).
+beforeEach(() => stubPublicDns());
 
 describe('OpenAICompatProvider', () => {
   let provider: OpenAICompatProvider;
@@ -67,6 +72,91 @@ describe('OpenAICompatProvider', () => {
     expect(capturedHeaders['Authorization']).toBe('Bearer my-key');
     expect(capturedHeaders['X-Custom']).toBe('test');
     expect(capturedBody.messages[0].role).toBe('user');
+  });
+
+  describe('Moonshot assistant `partial` prefill flag (#1038)', () => {
+    beforeEach(() => {
+      // The custom-platform SSRF guard resolves public hosts before every
+      // request; answer with a public address so no real DNS is needed.
+      vi.spyOn(dns.promises, 'lookup').mockResolvedValue([{ address: '203.0.113.10', family: 4 }] as any);
+    });
+    function captureBody(): { body: () => any } {
+      let captured: any = null;
+      vi.spyOn(global, 'fetch').mockImplementation(async (_url, init) => {
+        captured = JSON.parse((init as any).body);
+        return {
+          ok: true,
+          json: () => Promise.resolve({
+            id: 'test-id',
+            object: 'chat.completion',
+            created: 123,
+            model: 'test-model',
+            choices: [{ index: 0, message: { role: 'assistant', content: 'hi' }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+          }),
+        } as any;
+      });
+      return { body: () => captured };
+    }
+    const prefill: any = { role: 'assistant', content: 'continue this', partial: true };
+    const custom = (baseUrl: string) => new OpenAICompatProvider({ platform: 'custom', name: 'Custom', baseUrl });
+
+    it('forwards `partial` to a custom endpoint on a Moonshot host', async () => {
+      const captured = captureBody();
+      await custom('https://api.moonshot.ai/v1').chatCompletion('k', [prefill], 'kimi-k2-0905-preview');
+      expect(captured.body().messages[0].partial).toBe(true);
+
+      await custom('https://api.moonshot.cn/v1').chatCompletion('k', [prefill], 'moonshot-v1-8k');
+      expect(captured.body().messages[0].partial).toBe(true);
+
+      await custom('https://api.kimi.com/coding/v1').chatCompletion('k', [prefill], 'kimi-for-coding');
+      expect(captured.body().messages[0].partial).toBe(true);
+    });
+
+    it('strips `partial` for a custom endpoint on any other host, even for a Kimi model id', async () => {
+      const captured = captureBody();
+      await custom('http://127.0.0.1:11434/v1').chatCompletion('k', [prefill], 'kimi-k2:1t-cloud');
+      expect(captured.body().messages[0]).not.toHaveProperty('partial');
+      expect(captured.body().messages[0].content).toBe('continue this');
+
+      // A look-alike host is not Moonshot.
+      await custom('https://moonshot.ai.example.com/v1').chatCompletion('k', [prefill], 'kimi-latest');
+      expect(captured.body().messages[0]).not.toHaveProperty('partial');
+    });
+
+    it('strips `partial` on Groq even when the model id is a Kimi model', async () => {
+      const captured = captureBody();
+      const groq = new OpenAICompatProvider({ platform: 'groq', name: 'Groq', baseUrl: 'https://api.groq.com/openai/v1' });
+      await groq.chatCompletion('k', [prefill], 'moonshotai/kimi-k2-instruct-0905');
+      expect(captured.body().messages[0]).not.toHaveProperty('partial');
+      expect(captured.body().messages[0].content).toBe('continue this');
+    });
+
+    it('strips `partial` on a non-strict built-in gateway that serves Kimi models', async () => {
+      const captured = captureBody();
+      const openrouter = new OpenAICompatProvider({ platform: 'openrouter', name: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1' });
+      await openrouter.chatCompletion('k', [
+        { role: 'user', content: 'hi' },
+        { ...prefill, reasoning_content: 'kept: only partial is Moonshot-private' },
+      ], 'moonshotai/kimi-k2:free');
+      const msgs = captured.body().messages;
+      expect(msgs[1]).not.toHaveProperty('partial');
+      expect(msgs[1].reasoning_content).toBe('kept: only partial is Moonshot-private');
+      expect(msgs[0]).toEqual({ role: 'user', content: 'hi' });
+    });
+
+    it('also strips `partial` on the streaming path for non-Moonshot endpoints', async () => {
+      let captured: any = null;
+      vi.spyOn(global, 'fetch').mockImplementation(async (_url, init) => {
+        captured = JSON.parse((init as any).body);
+        return sseResponse(['data: [DONE]\n\n']);
+      });
+      await collect(custom('http://127.0.0.1:1234/v1').streamChatCompletion('k', [prefill], 'kimi-latest'));
+      expect(captured.messages[0]).not.toHaveProperty('partial');
+
+      await collect(custom('https://api.moonshot.ai/v1').streamChatCompletion('k', [prefill], 'kimi-latest'));
+      expect(captured.messages[0].partial).toBe(true);
+    });
   });
 
   it('uses a 60s chat timeout by default for OpenAI-compatible providers (#530)', async () => {
@@ -164,7 +254,7 @@ describe('OpenAICompatProvider', () => {
     expect(capturedBody.parallel_tool_calls).toBe(true);
   });
 
-  describe('forceSingleToolCall (NVIDIA NIM single-tool-call 400 — issue #255)', () => {
+  describe('forceSingleToolCall (NVIDIA NIM single-tool-call 400 â€” issue #255)', () => {
     const nim = () => new OpenAICompatProvider({
       platform: 'nvidia',
       name: 'NVIDIA NIM',
@@ -219,7 +309,7 @@ describe('OpenAICompatProvider', () => {
   it('explains a non-JSON 200 body instead of surfacing the raw parse error (#189)', async () => {
     // e.g. a custom base URL pointing at Ollama's native NDJSON /api endpoint:
     // real fetch's res.json() rejects with "Unexpected non-whitespace character
-    // after JSON at position …", which is useless to the user.
+    // after JSON at position â€¦", which is useless to the user.
     vi.spyOn(global, 'fetch').mockResolvedValueOnce({
       ok: true,
       status: 200,
@@ -234,7 +324,7 @@ describe('OpenAICompatProvider', () => {
   it('distinguishes a truncated 200 body (CDN keepalive) from a wrong-endpoint 200 body (#430)', async () => {
     // Cloudflare-fronted free-tier upstreams (Kilo routing Nemotron / Poolside Laguna)
     // deliver a partial JSON body when the 600s edge idle-keepalive fires mid-response.
-    // Node's JSON.parse surfaces that as "Unexpected end of JSON input" — different from
+    // Node's JSON.parse surfaces that as "Unexpected end of JSON input" â€” different from
     // the NDJSON / native-API case above. Operators were chasing a base-URL bug that
     // didn't exist because both paths produced the same error string.
     const headers = new Headers({ 'content-type': 'application/json' });
@@ -277,7 +367,7 @@ describe('OpenAICompatProvider', () => {
   it('does not flag NDJSON Content-Type as a truncation (#430 regression guard)', async () => {
     // A real Ollama-style upstream announces NDJSON via Content-Type. Even if
     // the parse error message happens to match the "after JSON at position"
-    // substring (NDJSON bodies do — the parser eats one object, then trips
+    // substring (NDJSON bodies do â€” the parser eats one object, then trips
     // on the next one), we must not misclassify it as a CDN truncation.
     const headers = new Headers({ 'content-type': 'application/x-ndjson' });
     vi.spyOn(global, 'fetch').mockResolvedValueOnce({
@@ -292,7 +382,7 @@ describe('OpenAICompatProvider', () => {
     ).rejects.toThrow(/not OpenAI-compatible/);
   });
 
-  it('does not classify NDJSON Content-Type as a truncation — explicit not.toThrow (#430)', async () => {
+  it('does not classify NDJSON Content-Type as a truncation â€” explicit not.toThrow (#430)', async () => {
     // Companion to the previous test: explicitly assert the truncation message
     // does NOT appear, so a future refactor can't silently switch the branch.
     const headers = new Headers({ 'content-type': 'application/x-ndjson' });
@@ -316,6 +406,27 @@ describe('OpenAICompatProvider', () => {
 
   it('should validate key using models endpoint', async () => {
     vi.spyOn(global, 'fetch').mockResolvedValueOnce({ ok: true, status: 200 } as any);
+    expect(await provider.validateKey('valid')).toBe(true);
+  });
+
+  it('validateKey treats a 200 that is not JSON as an error, not a healthy key (#1557)', async () => {
+    // Retired GitHub Models answered every path with 200 "OK" in plain text.
+    vi.spyOn(global, 'fetch').mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'text/plain' }),
+      text: () => Promise.resolve('OK\n'),
+    } as any);
+    await expect(provider.validateKey('any')).rejects.toThrow(/did not answer JSON/);
+  });
+
+  it('validateKey accepts a JSON model list', async () => {
+    vi.spyOn(global, 'fetch').mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      text: () => Promise.resolve('{"object":"list","data":[]}'),
+    } as any);
     expect(await provider.validateKey('valid')).toBe(true);
   });
 
@@ -413,7 +524,69 @@ describe('OpenAICompatProvider', () => {
     });
   });
 
-  it('folds reasoning into content when content is empty (Ollama style — bare `reasoning` field)', async () => {
+  it('strips assistant reasoning_content before sending messages to Groq (#1070)', async () => {
+    let body: any = null;
+    vi.spyOn(global, 'fetch').mockImplementation(async (_url, init) => {
+      body = JSON.parse((init as any).body);
+      return {
+        ok: true,
+        json: () => Promise.resolve({
+          id: 'id', object: 'chat.completion', created: 1, model: 'm',
+          choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        }),
+      } as any;
+    });
+
+    const groq = new OpenAICompatProvider({ platform: 'groq', name: 'Groq', baseUrl: 'https://api.groq.com/openai/v1' });
+    await groq.chatCompletion(
+      'k',
+      [{
+        role: 'assistant',
+        content: 'replayed turn',
+        reasoning_content: 'private chain from a prior thinking turn',
+      }],
+      'llama-3.3-70b-versatile',
+    );
+
+    // Groq is strict about unknown fields: reasoning_content must NOT reach the wire.
+    expect(body.messages[0]).not.toHaveProperty('reasoning_content');
+    expect(body.messages[0]).toEqual({ role: 'assistant', content: 'replayed turn' });
+  });
+
+  it('strips assistant reasoning_content before sending messages to Cerebras (#1070)', async () => {
+    let body: any = null;
+    vi.spyOn(global, 'fetch').mockImplementation(async (_url, init) => {
+      body = JSON.parse((init as any).body);
+      return {
+        ok: true,
+        json: () => Promise.resolve({
+          id: 'id', object: 'chat.completion', created: 1, model: 'm',
+          choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        }),
+      } as any;
+    });
+
+    const cerebras = new OpenAICompatProvider({ platform: 'cerebras', name: 'Cerebras', baseUrl: 'https://api.cerebras.ai/v1' });
+    await cerebras.chatCompletion(
+      'k',
+      [{
+        role: 'assistant',
+        content: 'replayed turn',
+        reasoning_content: 'private chain from a prior thinking turn',
+      }],
+      'zai-glm-4.7',
+    );
+
+    // Cerebras is strict about unknown fields: reasoning_content must NOT reach
+    // the wire (verified: 400 wrong_api_format 'property ... reasoning_content
+    // is unsupported', see vercel/ai#15042 / opencode#26762).
+    expect(body.messages[0]).not.toHaveProperty('reasoning_content');
+    expect(body.messages[0]).toEqual({ role: 'assistant', content: 'replayed turn' });
+  });
+
+  it('folds reasoning into content when content is empty (Ollama style â€” bare `reasoning` field)', async () => {
     vi.spyOn(global, 'fetch').mockResolvedValueOnce({
       ok: true,
       json: () => Promise.resolve({
@@ -498,7 +671,9 @@ describe('OpenAICompatProvider - platform instances', () => {
   const platforms = [
     { platform: 'groq',       name: 'Groq',          baseUrl: 'https://api.groq.com/openai/v1' },
     { platform: 'cerebras',   name: 'Cerebras',      baseUrl: 'https://api.cerebras.ai/v1' },
+    { platform: 'bai',        name: 'B.AI',          baseUrl: 'https://api.b.ai/v1' },
     { platform: 'anyapi',     name: 'AnyAPI',        baseUrl: 'https://api.anyapi.ai/v1' },
+    { platform: 'radeon',     name: 'AMD Radeon Cloud', baseUrl: 'https://developer.amd.com.cn/radeon/api/v1' },
     { platform: 'nvidia',     name: 'NVIDIA NIM',    baseUrl: 'https://integrate.api.nvidia.com/v1' },
     { platform: 'mistral',    name: 'Mistral',       baseUrl: 'https://api.mistral.ai/v1' },
     { platform: 'openrouter', name: 'OpenRouter',    baseUrl: 'https://openrouter.ai/api/v1' },
@@ -514,6 +689,13 @@ describe('OpenAICompatProvider - platform instances', () => {
     { platform: 'navy',       name: 'NavyAI',        baseUrl: 'https://api.navy/v1' },
     { platform: 'nara',       name: 'NaraRouter',    baseUrl: 'https://router.bynara.id/v1' },
     { platform: 'sealion',    name: 'SEA-LION',      baseUrl: 'https://api.sea-lion.ai/v1' },
+    { platform: 'orcarouter', name: 'OrcaRouter',    baseUrl: 'https://api.orcarouter.ai/v1' },
+    // unorouter's /v1/models requires auth (401 without a key), so default
+    // key validation works â€” no validateUrl override, unlike xkiro.
+    { platform: 'unorouter', name: 'UnoRouter',      baseUrl: 'https://api.unorouter.com/v1' },
+    // xkiro validates against /v1/usage (its /v1/models is public â€” 200 with no
+    // key), so it carries a validateUrl; chat routing is stock openai-compat.
+    { platform: 'xkiro',      name: 'xKiro',         baseUrl: 'https://api.xkiro.com/v1' },
     // modelscope registers a ModelScopeProvider subclass (custom validateKey,
     // see providers/modelscope.test.ts) but chat routing is stock openai-compat.
     { platform: 'modelscope', name: 'ModelScope',    baseUrl: 'https://api-inference.modelscope.cn/v1' },
@@ -625,7 +807,7 @@ describe('OpenAICompatProvider - platform instances', () => {
     });
 
     // The rescue turns a provider 400 into a success. If what it recovered does
-    // not satisfy the tool's schema, that success is one the client cannot use —
+    // not satisfy the tool's schema, that success is one the client cannot use â€”
     // so with the opt-in verdict on, decline the rescue and let the original
     // error propagate, exactly as it did before #264.
     it('declines the rescue when the recovered arguments violate the schema', async () => {
@@ -883,170 +1065,301 @@ describe('reasoning: request knob + <think> extraction (P2 #16)', () => {
   });
 });
 
-describe('x-opencode-session header (opencode.ai endpoints)', () => {
-  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+describe('OpenAICompatProvider in-band out-of-credits notice (#pollinations-inband)', () => {
+  // The canned Pollinations top-up message returned as a 200 body.
+  const CREDITS = "The account behind this API key doesn't have enough credits. " +
+    'Please top up (https://enter.pollinations.ai/top-up?ref=agent_low_balance_topup) or ' +
+    'complete a quest (https://enter.pollinations.ai/quests?ref=agent_low_balance_quests), then try again.';
 
-  afterEach(() => {
-    vi.restoreAllMocks();
+  afterEach(() => vi.restoreAllMocks());
+
+  const provider = () => new OpenAICompatProvider({ platform: 'groq', name: 'Pollinations', baseUrl: 'https://x/v1' });
+
+  function sse(frames: string[]): any {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const encoder = new TextEncoder();
+        for (const f of frames) controller.enqueue(encoder.encode(f));
+        controller.close();
+      },
+    });
+    return { ok: true, body: stream, headers: new Headers() };
+  }
+  const dataFrame = (delta: Record<string, unknown>, finish: string | null = null) =>
+    `data: ${JSON.stringify({ id: 's1', object: 'chat.completion.chunk', created: 1, model: 'm', choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
+  async function collect<T>(g: AsyncGenerator<T>): Promise<T[]> {
+    const out: T[] = [];
+    for await (const c of g) out.push(c);
+    return out;
+  }
+
+  describe('inBandCreditsError', () => {
+    it('flags the Pollinations notice and a truncated prefix of it', () => {
+      expect(inBandCreditsError(CREDITS)).toBeTruthy();
+      expect(inBandCreditsError("doesn't have enough credits. Please top up")).toBeTruthy();
+    });
+    it('does not flag a genuine reply that merely mentions credits', () => {
+      expect(inBandCreditsError("You don't need enough credits upfront â€” just enable billing.")).toBeNull();
+      expect(inBandCreditsError('Here is a poem about the ocean.')).toBeNull();
+      expect(inBandCreditsError('')).toBeNull();
+      expect(inBandCreditsError(undefined)).toBeNull();
+    });
   });
 
-  function sseResponse(frames: string[]): any {
-    const stream = new ReadableStream<Uint8Array>({
+  it('non-stream: throws a payment-required error instead of returning the notice', async () => {
+    vi.spyOn(global, 'fetch').mockImplementation(async () => ({
+      ok: true,
+      headers: new Headers(),
+      json: () => Promise.resolve({
+        id: 'x', object: 'chat.completion', created: 1, model: 'm',
+        choices: [{ index: 0, message: { role: 'assistant', content: CREDITS }, finish_reason: 'stop' }],
+      }),
+    }) as any);
+    await expect(provider().chatCompletion('k', [{ role: 'user', content: 'q' }], 'm'))
+      .rejects.toThrow(/402|insufficient credit/i);
+  });
+
+  it('non-stream: a normal reply is returned unchanged', async () => {
+    vi.spyOn(global, 'fetch').mockImplementation(async () => ({
+      ok: true,
+      headers: new Headers(),
+      json: () => Promise.resolve({
+        id: 'x', object: 'chat.completion', created: 1, model: 'm',
+        choices: [{ index: 0, message: { role: 'assistant', content: 'hello there' }, finish_reason: 'stop' }],
+      }),
+    }) as any);
+    const res = await provider().chatCompletion('k', [{ role: 'user', content: 'q' }], 'm');
+    expect(res.choices[0].message.content).toBe('hello there');
+  });
+
+  it('stream: throws before yielding any chunk when the body is a credits notice', async () => {
+    vi.spyOn(global, 'fetch').mockImplementation(async () => sse([
+      dataFrame({ role: 'assistant' }),
+      dataFrame({ content: CREDITS }),
+      dataFrame({}, 'stop'),
+      'data: [DONE]\n\n',
+    ]));
+    await expect(collect(provider().streamChatCompletion('k', [{ role: 'user', content: 'q' }], 'm')))
+      .rejects.toThrow(/402|insufficient credit/i);
+  });
+
+  it('stream: a normal reply passes through unchanged', async () => {
+    vi.spyOn(global, 'fetch').mockImplementation(async () => sse([
+      dataFrame({ role: 'assistant' }),
+      dataFrame({ content: 'Hello ' }),
+      dataFrame({ content: 'world' }),
+      dataFrame({}, 'stop'),
+      'data: [DONE]\n\n',
+    ]));
+    const chunks = await collect(provider().streamChatCompletion('k', [{ role: 'user', content: 'q' }], 'm'));
+    expect(chunks.map(c => c.choices?.[0]?.delta?.content ?? '').join('')).toBe('Hello world');
+  });
+});
+
+describe('pinned tool_choice retry on custom endpoints (#1548)', () => {
+  const custom = () => new OpenAICompatProvider({ platform: 'custom', name: 'Custom', baseUrl: 'http://127.0.0.1:1234/v1' });
+  const moveNote = { type: 'function' as const, function: { name: 'move_note', description: 'Move a note', parameters: { type: 'object', properties: { folder: { type: 'string' } }, required: ['folder'] } } };
+  const tagNote = { type: 'function' as const, function: { name: 'tag_note', description: 'Tag a note', parameters: { type: 'object', properties: { tag: { type: 'string' } } } } };
+  const pinned = { type: 'function' as const, function: { name: 'move_note' } };
+  const messages = [{ role: 'user' as const, content: 'File this note under Finance.' }];
+  const badRequest = () => ({ ok: false, status: 400, statusText: 'Bad Request', json: () => Promise.resolve({}) }) as any;
+  const toolCallResponse = () => ({
+    ok: true,
+    json: () => Promise.resolve({
+      id: 'x', object: 'chat.completion', created: 1, model: 'm',
+      choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'move_note', arguments: '{"folder":"Finance"}' } }] }, finish_reason: 'tool_calls' }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+    }),
+  }) as any;
+  const toolCallStream = () => {
+    const frames = [
+      'data: {"id":"x","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"move_note","arguments":"{\\"folder\\":\\"Finance\\"}"}}]},"finish_reason":null}]}\n\n',
+      'data: {"id":"x","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n',
+      'data: [DONE]\n\n',
+    ];
+    const body = new ReadableStream<Uint8Array>({
       start(controller) {
         const encoder = new TextEncoder();
         for (const frame of frames) controller.enqueue(encoder.encode(frame));
         controller.close();
       },
     });
-    return { ok: true, body: stream, headers: new Headers() };
+    return { ok: true, status: 200, body, headers: new Headers() } as any;
+  };
+
+  /** Answer each request with the next response and record every request body. */
+  function upstream(...responses: Array<() => any>) {
+    const bodies: any[] = [];
+    vi.spyOn(global, 'fetch').mockImplementation(async (_u, init) => {
+      bodies.push(JSON.parse((init as any).body));
+      const next = responses[bodies.length - 1];
+      if (!next) throw new Error(`unexpected request #${bodies.length}`);
+      return next();
+    });
+    return bodies;
   }
 
-  async function collect<T>(gen: AsyncGenerator<T>): Promise<T[]> {
-    const out: T[] = [];
-    for await (const chunk of gen) out.push(chunk);
-    return out;
-  }
+  let log: ReturnType<typeof vi.spyOn>;
+  beforeEach(() => {
+    log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
 
-  /** Stub fetch at the wire layer and record the header object of every
-   * request the provider builds. Non-streaming calls resolve a JSON 200;
-   * streaming calls resolve an SSE stream. */
-  function recordRequests(): Record<string, string>[] {
-    const seen: Record<string, string>[] = [];
-    vi.spyOn(global, 'fetch').mockImplementation(async (url, init) => {
-      seen.push((init as any).headers as Record<string, string>);
-      const body = JSON.parse((init as any).body as string);
-      if (body.stream) {
-        return sseResponse([
-          'data: {"id":"s1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"role":"assistant"}}]}\n\n',
-          'data: {"id":"s1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\n',
-          'data: [DONE]\n\n',
-        ]);
-      }
+  it('sends the object form first and does not retry when the endpoint accepts it', async () => {
+    const bodies = upstream(toolCallResponse);
+    const r = await custom().chatCompletion('k', messages, 'm', { tools: [moveNote, tagNote], tool_choice: pinned });
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0].tool_choice).toEqual(pinned);
+    expect(bodies[0].tools).toEqual([moveNote, tagNote]);
+    expect(r.choices[0].message.tool_calls?.[0].function.name).toBe('move_note');
+  });
+
+  it('non-stream: retries a 400 once with "required" over only the pinned tool', async () => {
+    const bodies = upstream(badRequest, toolCallResponse);
+    const r = await custom().chatCompletion('k', messages, 'm', { tools: [moveNote, tagNote], tool_choice: pinned, max_tokens: 300 });
+    expect(bodies).toHaveLength(2);
+    expect(bodies[1].tool_choice).toBe('required');
+    expect(bodies[1].tools).toEqual([moveNote]);
+    expect(bodies[1].messages).toEqual(bodies[0].messages);
+    expect(bodies[1].max_tokens).toBe(bodies[0].max_tokens);
+    expect(r.choices[0].message.tool_calls?.[0].function).toEqual({ name: 'move_note', arguments: '{"folder":"Finance"}' });
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('#1548'));
+  });
+
+  it('stream: retries a 400 once with "required" over only the pinned tool', async () => {
+    const bodies = upstream(badRequest, toolCallStream);
+    const chunks: any[] = [];
+    for await (const c of custom().streamChatCompletion('k', messages, 'm', { tools: [moveNote, tagNote], tool_choice: pinned })) chunks.push(c);
+    expect(bodies).toHaveLength(2);
+    expect(bodies[0].tool_choice).toEqual(pinned);
+    expect(bodies[1].tool_choice).toBe('required');
+    expect(bodies[1].tools).toEqual([moveNote]);
+    expect(bodies[1].stream).toBe(true);
+    const calls = chunks.flatMap(c => c.choices[0]?.delta?.tool_calls ?? []);
+    expect(calls[0].function.name).toBe('move_note');
+  });
+
+  const rejected = (message: string) => () => ({ ok: false, status: 400, statusText: 'Bad Request', json: () => Promise.resolve({ error: { message } }) }) as any;
+
+  it('non-stream: throws the retry error when the rewritten request is rejected too, without a third attempt', async () => {
+    const bodies = upstream(rejected('first rejection'), rejected('retry rejection'));
+    await expect(custom().chatCompletion('k', messages, 'm', { tools: [moveNote], tool_choice: pinned })).rejects.toThrow('Custom API error 400: retry rejection');
+    expect(bodies).toHaveLength(2);
+  });
+
+  it('stream: throws the retry error when the rewritten request is rejected too, without a third attempt', async () => {
+    const bodies = upstream(rejected('first rejection'), rejected('retry rejection'));
+    const drain = async () => {
+      for await (const _ of custom().streamChatCompletion('k', messages, 'm', { tools: [moveNote], tool_choice: pinned })) { /* drain */ }
+    };
+    await expect(drain()).rejects.toThrow('Custom API error 400: retry rejection');
+    expect(bodies).toHaveLength(2);
+  });
+
+  it('does not retry when tool_choice is already a string', async () => {
+    const bodies = upstream(badRequest);
+    await expect(custom().chatCompletion('k', messages, 'm', { tools: [moveNote], tool_choice: 'required' })).rejects.toThrow('Custom API error 400');
+    expect(bodies).toHaveLength(1);
+  });
+
+  it('does not retry when the pinned function is not among the tools', async () => {
+    const bodies = upstream(badRequest);
+    await expect(custom().chatCompletion('k', messages, 'm', { tools: [tagNote], tool_choice: pinned })).rejects.toThrow('Custom API error 400');
+    expect(bodies).toHaveLength(1);
+  });
+
+  it('does not retry errors other than 400', async () => {
+    const bodies = upstream(() => ({ ok: false, status: 500, statusText: 'Internal Server Error', json: () => Promise.resolve({}) }) as any);
+    await expect(custom().chatCompletion('k', messages, 'm', { tools: [moveNote], tool_choice: pinned })).rejects.toThrow('Custom API error 500');
+    expect(bodies).toHaveLength(1);
+  });
+
+  it('does not retry built-in platforms', async () => {
+    const groq = new OpenAICompatProvider({ platform: 'groq', name: 'Groq', baseUrl: 'https://api.groq.com/openai/v1' });
+    const bodies = upstream(badRequest);
+    await expect(groq.chatCompletion('k', messages, 'm', { tools: [moveNote], tool_choice: pinned })).rejects.toThrow('Groq API error 400');
+    expect(bodies).toHaveLength(1);
+  });
+});
+
+describe('OpenCode session header (#1639)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function upstream() {
+    return vi.spyOn(global, 'fetch').mockImplementation(async (_url, init) => {
+      (global as any).__lastHeaders = (init as any).headers;
       return {
         ok: true,
         json: () => Promise.resolve({
           id: 'x', object: 'chat.completion', created: 1, model: 'm',
-          choices: [{ index: 0, message: { role: 'assistant', content: 'hi' }, finish_reason: 'stop' }],
+          choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
           usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
         }),
       } as any;
     });
-    return seen;
   }
 
-  it('opencode.ai base URL: non-streaming request carries a UUID x-opencode-session header', async () => {
-    const seen = recordRequests();
-    const p = new OpenAICompatProvider({
-      platform: 'opencode',
-      name: 'OpenCode Zen',
-      baseUrl: 'https://opencode.ai/zen/v1',
-    });
-
-    await p.chatCompletion('k', [{ role: 'user', content: 'hi' }], 'm');
-
-    expect(seen).toHaveLength(1);
-    const value = seen[0]['x-opencode-session'];
-    expect(value).toBeDefined();
-    expect(value).toMatch(UUID_RE);
-    // Pre-fix headers are preserved alongside it.
-    expect(seen[0]['Authorization']).toBe('Bearer k');
-    expect(seen[0]['Content-Type']).toBe('application/json');
+  it('carries a stable x-opencode-session on chat completions', async () => {
+    const zen = new OpenAICompatProvider({ platform: 'custom', name: 'OpenCode Go', baseUrl: 'https://opencode.ai/zen/go/v1' });
+    const spy = upstream();
+    await zen.chatCompletion('k', [{ role: 'user', content: 'hi' }], 'glm-5.3');
+    const first = (global as any).__lastHeaders['x-opencode-session'];
+    expect(first).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+    await zen.chatCompletion('k', [{ role: 'user', content: 'hi again' }], 'glm-5.3');
+    expect((global as any).__lastHeaders['x-opencode-session']).toBe(first);
+    expect(spy).toHaveBeenCalled();
   });
 
-  it('opencode.ai base URL: the same session UUID is sent on every request from the same instance', async () => {
-    const seen = recordRequests();
-    const p = new OpenAICompatProvider({
-      platform: 'opencode',
-      name: 'OpenCode Zen',
-      baseUrl: 'https://opencode.ai/zen/v1',
-    });
-
-    await p.chatCompletion('k', [{ role: 'user', content: 'first' }], 'm');
-    await p.chatCompletion('k', [{ role: 'user', content: 'second' }], 'm');
-
-    expect(seen).toHaveLength(2);
-    const first = seen[0]['x-opencode-session'];
-    const second = seen[1]['x-opencode-session'];
-    expect(first).toMatch(UUID_RE);
-    expect(second).toBe(first);
+  it('derives a different session per credential, stably', async () => {
+    const zen = new OpenAICompatProvider({ platform: 'custom', name: 'OpenCode Go', baseUrl: 'https://opencode.ai/zen/go/v1' });
+    upstream();
+    await zen.chatCompletion('key-one', [{ role: 'user', content: 'hi' }], 'm');
+    const one = (global as any).__lastHeaders['x-opencode-session'];
+    await zen.chatCompletion('key-two', [{ role: 'user', content: 'hi' }], 'm');
+    const two = (global as any).__lastHeaders['x-opencode-session'];
+    expect(one).not.toBe(two);
+    const zen2 = new OpenAICompatProvider({ platform: 'custom', name: 'OpenCode Go', baseUrl: 'https://opencode.ai/zen/go/v1' });
+    await zen2.chatCompletion('key-one', [{ role: 'user', content: 'hi' }], 'm');
+    expect((global as any).__lastHeaders['x-opencode-session']).toBe(one);
   });
 
-  it('opencode.ai base URL: the streaming path carries the same session UUID', async () => {
-    const seen = recordRequests();
-    const p = new OpenAICompatProvider({
-      platform: 'opencode',
-      name: 'OpenCode Zen',
-      baseUrl: 'https://opencode.ai/zen/v1',
-    });
-
-    await p.chatCompletion('k', [{ role: 'user', content: 'hi' }], 'm');
-    const chunks = await collect(p.streamChatCompletion('k', [{ role: 'user', content: 'hi' }], 'm'));
-    expect(chunks.length).toBeGreaterThan(0);
-
-    expect(seen).toHaveLength(2);
-    const nonStream = seen[0]['x-opencode-session'];
-    const stream = seen[1]['x-opencode-session'];
-    expect(nonStream).toMatch(UUID_RE);
-    expect(stream).toBe(nonStream);
-  });
-
-  it('opencode.ai base URL: two instances get independent session UUIDs', async () => {
-    const seen = recordRequests();
-    const a = new OpenAICompatProvider({
-      platform: 'opencode', name: 'A', baseUrl: 'https://opencode.ai/zen/v1',
-    });
-    const b = new OpenAICompatProvider({
-      platform: 'opencode', name: 'B', baseUrl: 'https://opencode.ai/zen/v1',
-    });
-
-    await a.chatCompletion('k', [{ role: 'user', content: 'hi' }], 'm');
-    await b.chatCompletion('k', [{ role: 'user', content: 'hi' }], 'm');
-
-    expect(seen).toHaveLength(2);
-    expect(seen[0]['x-opencode-session']).toMatch(UUID_RE);
-    expect(seen[1]['x-opencode-session']).toMatch(UUID_RE);
-    expect(seen[0]['x-opencode-session']).not.toBe(seen[1]['x-opencode-session']);
-  });
-
-  it('any other base URL host: NO x-opencode-session header, headers byte-for-byte pre-fix', async () => {
-    const seen: Record<string, string>[] = [];
+  it('carries the header on the streaming path too, and stays off other endpoints', async () => {
+    const frames = ['data: {"id":"x","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n', 'data: [DONE]\n\n'];
+    const encoder = new TextEncoder();
     vi.spyOn(global, 'fetch').mockImplementation(async (_url, init) => {
-      seen.push((init as any).headers);
-      const body = JSON.parse((init as any).body);
-      if (body.stream) {
-        return sseResponse([
-          'data: {"id":"s1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\n',
-          'data: [DONE]\n\n',
-        ]);
-      }
+      (global as any).__lastHeaders = (init as any).headers;
+      const stream = new ReadableStream<Uint8Array>({ start(c) { for (const f of frames) c.enqueue(encoder.encode(f)); c.close(); } });
       return {
-        ok: true,
+        ok: true, body: stream, headers: new Headers(),
         json: () => Promise.resolve({
           id: 'x', object: 'chat.completion', created: 1, model: 'm',
-          choices: [{ index: 0, message: { role: 'assistant', content: 'hi' }, finish_reason: 'stop' }],
+          choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
           usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
         }),
       } as any;
     });
+    const zen = new OpenAICompatProvider({ platform: 'custom', name: 'OpenCode Go', baseUrl: 'https://zen.opencode.ai/v1' });
+    for await (const _chunk of zen.streamChatCompletion('k', [{ role: 'user', content: 'hi' }], 'm')) { /* drain */ }
+    expect((global as any).__lastHeaders['x-opencode-session']).toMatch(/^[0-9a-f-]{36}$/);
 
-    const p = new OpenAICompatProvider({
-      platform: 'groq',
-      name: 'TestProvider',
-      baseUrl: 'https://example.com/v1',
-      extraHeaders: { 'X-Custom': 'test' },
+    const groq = new OpenAICompatProvider({ platform: 'groq', name: 'Groq', baseUrl: 'https://api.groq.com/openai/v1' });
+    await groq.chatCompletion('k', [{ role: 'user', content: 'hi' }], 'm');
+    expect((global as any).__lastHeaders['x-opencode-session']).toBeUndefined();
+  });
+
+  it('does not send the header on the models health check, which opencode answers without it', async () => {
+    const zen = new OpenAICompatProvider({ platform: 'custom', name: 'OpenCode Go', baseUrl: 'https://opencode.ai/zen/go/v1' });
+    vi.spyOn(global, 'fetch').mockImplementation(async (_url, init) => {
+      (global as any).__lastHeaders = (init as any).headers;
+      return { ok: true, status: 200, headers: new Headers(), json: () => Promise.resolve({ data: [] }) } as any;
     });
-
-    await p.chatCompletion('my-key', [{ role: 'user', content: 'test' }], 'test-model');
-    await collect(p.streamChatCompletion('my-key', [{ role: 'user', content: 'test' }], 'test-model'));
-
-    expect(seen).toHaveLength(2);
-    for (const headers of seen) {
-      expect(headers).not.toHaveProperty('x-opencode-session');
-      // Exact pre-fix header set and values.
-      expect(Object.keys(headers).sort()).toEqual(['Authorization', 'Content-Type', 'X-Custom']);
-      expect(headers['Authorization']).toBe('Bearer my-key');
-      expect(headers['Content-Type']).toBe('application/json');
-      expect(headers['X-Custom']).toBe('test');
+    await zen.validateKey?.('k');
+    if ((global as any).__lastHeaders) {
+      expect((global as any).__lastHeaders['x-opencode-session']).toBeUndefined();
     }
   });
 });
