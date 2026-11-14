@@ -368,16 +368,18 @@ export function createUpdateRouter(options: UpdateRouterOptions = {}): Router {
 
     const environmentSha = validSha(env.FREELLMAPI_COMMIT_SHA);
     const installMethod = env.FREELLMAPI_INSTALL_METHOD;
-    if (installMethod === 'docker' || installMethod === 'desktop') {
-      // Deliberately before the SHA check: a self-built image without
-      // --build-arg has no embedded SHA, and it is still a container install.
+
+    // Deliberately before the SHA check: a self-built image without
+    // --build-arg has no embedded SHA, and it is still a container install.
+    if (installMethod === 'docker') {
       identity = { sha: environmentSha, installation: installMethod };
       return identity;
     }
 
     try {
+      const cwd = env.FREELLMAPI_REPO_ROOT ?? process.cwd();
       const { stdout } = await execFile('git', ['rev-parse', 'HEAD'], {
-        cwd: options.cwd ?? process.cwd(),
+        cwd,
         encoding: 'utf8',
         timeout: 5_000,
       });
@@ -390,6 +392,13 @@ export function createUpdateRouter(options: UpdateRouterOptions = {}): Router {
       // A packaged or custom build may not have Git metadata.
     }
 
+    // If we get here, we didn't get a SHA from git.
+    if (installMethod === 'desktop') {
+      // For desktop, we still want to mark it as a desktop install even without SHA.
+      identity = { sha: null, installation: 'desktop' };
+      return identity;
+    }
+
     identity = { sha: null, installation: 'unknown' };
     return identity;
   }
@@ -398,7 +407,7 @@ export function createUpdateRouter(options: UpdateRouterOptions = {}): Router {
     const checkedAtMs = now();
     const baseResult = {
       installation: currentIdentity.installation,
-      localSha: currentIdentity.sha!.slice(0, 7),
+      localSha: currentIdentity.sha ? currentIdentity.sha.slice(0, 7) : null,
       checkedAt: new Date(checkedAtMs).toISOString(),
       version: appVersion(),
     };

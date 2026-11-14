@@ -8,6 +8,8 @@
 // relative imports in sync with the repo-root default in main.ts.
 import '../../server/src/env.js';
 import crypto from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { Server } from 'node:http';
 import { createApp } from '../../server/src/app.js';
 import { initDb, getDb, getUnifiedApiKey } from '../../server/src/db/index.js';
@@ -29,6 +31,29 @@ export interface ServerHandle {
   server: Server;
   port: number;
 }
+
+// At startup, load build-time commit metadata written by bundle-server.mjs
+// into build/commit.json. This is the reliable injection point because
+// esbuild's `define` only replaces the exact expression `process.env.X`, but
+// the server's update.ts reads env vars through an `env` variable
+// (`env = options.env ?? process.env`).
+const commitPath = new URL('./commit.json', import.meta.url);
+try {
+  const meta = JSON.parse(readFileSync(fileURLToPath(commitPath), 'utf8'));
+  process.env.FREELLMAPI_INSTALL_METHOD = meta.installMethod ?? 'desktop';
+  if (meta.sha) process.env.FREELLMAPI_COMMIT_SHA = meta.sha;
+} catch {
+  // No commit.json (e.g. running from source via `npm run dev`); the server's
+  // git-rev-parse fallback will handle source installs.
+  process.env.FREELLMAPI_INSTALL_METHOD = 'desktop';
+}
+
+// Set the repository root for git operations. The server is run from
+// desktop/build, so the repo root is two levels up.
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const repoRoot = path.resolve(__dirname, '..', '..');
+process.env.FREELLMAPI_REPO_ROOT = repoRoot;
 
 export async function startServer(opts: StartOptions): Promise<ServerHandle> {
   process.env.CLIENT_DIST = opts.clientDist;
