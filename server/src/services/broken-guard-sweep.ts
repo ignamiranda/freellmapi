@@ -78,7 +78,7 @@ export async function runBrokenGuardSweep(): Promise<void> {
               last_probe_at = ?,
               last_probe_result = ?,
               state = 'demoted'
-           WHERE platform = ? AND model_id = ? ${endpoint_scope ? 'AND endpoint_scope = ?' : 'AND (endpoint_scope IS NULL OR endpoint_scope = "")'} AND key_id = ?`
+           WHERE platform = ? AND model_id = ? ${endpoint_scope ? 'AND endpoint_scope = ?' : `AND (endpoint_scope IS NULL OR endpoint_scope = '')`} AND key_id = ?`
         ).run(...params);
 
         console.log(`[BrokenGuardSweep] demoted model ${platform}/${model_id} key ${key_id} (consecutive_broken_count=${consecutive_broken_count})`);
@@ -238,7 +238,7 @@ async function probeModel(db: any, platform: string, modelId: string,
             demote_reason = NULL,
             last_probe_result = 'pass',
             last_probe_at = ?
-         WHERE platform = ? AND model_id = ? ${endpointScope ? 'AND endpoint_scope = ?' : 'AND (endpoint_scope IS NULL OR endpoint_scope = "")'} AND key_id = ?`;
+         WHERE platform = ? AND model_id = ? ${endpointScope ? 'AND endpoint_scope = ?' : `AND (endpoint_scope IS NULL OR endpoint_scope = '')`} AND key_id = ?`;
       const params = [Date.now(), platform, modelId];
       if (endpointScope) params.push(endpointScope);
       params.push(keyId);
