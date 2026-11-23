@@ -16,6 +16,7 @@ import { AIHordeProvider } from './aihorde.js';
 import { ModelScopeProvider } from './modelscope.js';
 import { PollinationsProvider } from './pollinations.js';
 import { ZhipuProvider } from './zhipu.js';
+import { PuterProvider } from './puter.js';
 import { SailProvider } from './sail.js';
 import { AclideProvider } from './aclide.js';
 import { SpekaProvider } from './speka.js';
@@ -42,6 +43,8 @@ import { SeptorProvider } from './septor.js';
 import { ClodProvider } from './clod.js';
 import { SpeechifyProvider } from './speechify.js';
 import { VarosityProvider } from './varosity.js';
+import { SpeechFlowProvider } from './speechflow.js';
+import { MeldportProvider } from './meldport.js';
 import { RimeProvider } from './rime.js';
 import { TypecastProvider, CartesiaProvider } from './voice-gateways.js';
 import { SilvrProvider } from './silvr.js';
@@ -94,6 +97,7 @@ register(new OpenAICompatProvider({
 // usage beyond that grant is pay-as-you-go. Live-tested 2026-09-01. Model rows
 // stay in Oracle so the existing Premium-now / Free-after-30-days gate applies.
 register(new SailProvider());
+register(new PuterProvider());
 register(new AclideProvider());
 register(new SpekaProvider());
 register(new KenariProvider());
@@ -134,6 +138,8 @@ register(new ClodProvider());
 register(new SpeechifyProvider());
 register(new VarosityProvider());
 register(new RimeProvider());
+register(new SpeechFlowProvider());
+register(new MeldportProvider());
 register(new TypecastProvider());
 register(new CartesiaProvider());
 register(new SilvrProvider());
@@ -191,6 +197,22 @@ register(new OpenAICompatProvider({
   platform: 'powertokens',
   name: 'PowerTokens',
   baseUrl: 'https://api.powertokens.ai/v1',
+}));
+
+// cheapllm.shop - OpenAI-compatible host for a single model,
+// deepseek-v4.1-flash-1017 (https://cheapllm.shop/v1). Free tier per
+// https://cheapllm.shop/docs#free-tier (checked 2026-11-10): free with no rate
+// limit during the beta, then a permanent free tier of at least 5,000 input +
+// 1,000 output tokens per rolling hour per account; email sign-up, no card.
+// When busy it queues and retries instead of answering 429, and the model
+// reasons before answering, so allow 180s. GET /v1/models is public without a
+// key but answers 401 when a bad key is sent, so the default validation probe
+// is meaningful and free. Model rows live in the hosted catalog.
+register(new OpenAICompatProvider({
+  platform: 'cheapllm',
+  name: 'cheapllm.shop',
+  baseUrl: 'https://cheapllm.shop/v1',
+  timeoutMs: 180_000,
 }));
 
 // AMD Radeon Cloud TokenFactory — the shared Model API is OpenAI-compatible
