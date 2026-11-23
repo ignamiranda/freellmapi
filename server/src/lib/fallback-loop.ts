@@ -1675,6 +1675,49 @@ async function runFallbackLoopAttempts(hooks: FallbackHooks, trace: RequestTrace
         }
         const errorClass = classifyAttemptError(err);
         attempts.push({ platform: route.platform, modelId: route.modelId, keyOrdinal: keyOrdinal(route), errorClass });
+
+        // ── Broken-model guard: increment persistent per-model counters on empty completion ────────
+        // When a model produces an empty completion, update the persistent broken-state row so
+        // the periodic sweep can evaluate demotion thresholds that survive server restarts.
+        if (errorClass === 'empty_completion') {
+          const db = getDb();
+          const platform = route.platform;
+          const modelId = route.modelId;
+          const keyId = route.keyId;
+          const endpointScope = route.endpointScope ?? '';
+          let row = db.prepare(
+            'SELECT * FROM model_probe_status WHERE platform = ? AND model_id = ? AND endpoint_scope = ? AND key_id = ?'
+          ).all(platform, modelId, endpointScope, keyId) as any[];
+          if (row.length === 0) {
+            // Create new row if none exists (model not yet probed)
+            db.prepare(
+              `INSERT INTO model_probe_status (platform, model_id, endpoint_scope, key_id,
+                  consecutive_broken_count, last_broken_at, total_broken_24h, state,
+                  demote_reason, last_probe_at, last_probe_result)
+               VALUES (?, ?, ?, ?, 1, ?, 1, 'broken', 'empty_completion', ?, '')`
+            ).run(platform, modelId, endpointScope, keyId, Date.now(), Date.now());
+          } else {
+            const r = row[0];
+            const newConsecutive = (r.consecutive_broken_count ?? 0) + 1;
+            const lastBroken = r.last_broken_at ? new Date(r.last_broken_at) : null;
+            // Rolling 24h window: increment total_broken_24h if the previous broken_at is within 24h
+            const totalBroken24h = lastBroken && Date.now() - lastBroken.getTime() < 86400000
+              ? (r.total_broken_24h ?? 0) + 1
+              : 1; // reset if outside 24h window, start at 1 for this occurrence
+            const state = newConsecutive >= 3 ? 'broken' : 'operational';
+            const demoteReason = 'empty_completion_threshold';
+            db.prepare(
+              `UPDATE model_probe_status SET consecutive_broken_count = ?,
+                  last_broken_at = ?,
+                  total_broken_24h = ?,
+                  state = ?,
+                  demote_reason = ?,
+                  last_probe_at = ?,
+                  last_probe_result = ''
+               WHERE platform = ? AND model_id = ? AND endpoint_scope = ? AND key_id = ?`
+            ).run(newConsecutive, Date.now(), totalBroken24h, state, demoteReason, Date.now(), platform, modelId, endpointScope, keyId);
+          }
+        }
         traceAttempt(errorClass, err);
         lastError = err;
         // A still-exempt skipBench failure (format ignored, hidden-reasoning

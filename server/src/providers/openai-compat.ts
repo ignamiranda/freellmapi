@@ -162,6 +162,8 @@ export class OpenAICompatProvider extends BaseProvider {
   private readonly forwardsPartial: boolean;
   /** Optional provider-reported quota endpoint (#1403). */
   private readonly quotaProbe?: QuotaProbeSpec;
+  /** OpenCode session ID for routing headers. */
+  private readonly opencodeSessionId?: string;
 
   constructor(opts: {
     platform: Platform;
@@ -173,6 +175,7 @@ export class OpenAICompatProvider extends BaseProvider {
     keyless?: boolean;
     forceSingleToolCall?: boolean;
     quotaProbe?: QuotaProbeSpec;
+    opencodeSessionId?: string;
   }) {
     super();
     this.platform = opts.platform;
@@ -186,6 +189,7 @@ export class OpenAICompatProvider extends BaseProvider {
     this.forceSingleToolCall = opts.forceSingleToolCall ?? false;
     this.forwardsPartial = opts.platform === 'custom' && isMoonshotEndpoint(opts.baseUrl);
     this.quotaProbe = opts.quotaProbe;
+    this.opencodeSessionId = opts.opencodeSessionId;
   }
 
   /** Resolve the parallel_tool_calls flag to send upstream. For providers that

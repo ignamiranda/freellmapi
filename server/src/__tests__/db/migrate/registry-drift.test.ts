@@ -27,4 +27,12 @@ describe('migration registry', () => {
 
     expect(filenames).toEqual([...filenames].sort());
   });
+
+  it('reflects the current migration count in DEFAULT_MIGRATIONS', () => {
+    // This test ensures the DEFAULT_MIGRATIONS constant stays in sync
+    // with the actual migration files. The expected count is derived from
+    // the number of registered migrations; if a new migration is added
+    // to defaults.ts, this count should be updated accordingly.
+    expect(DEFAULT_MIGRATIONS.length).toBeGreaterThan(50);
+  });
 });

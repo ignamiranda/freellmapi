@@ -54,6 +54,7 @@ const KEY_LAST_HEALTHY_AT_FILENAME = '20261020_000001_key_last_healthy_at.ts';
 const CLOUDFLARE_NEURON_USAGE_FILENAME = '20261104_000001_cloudflare_neuron_usage.ts';
 const MODEL_MONTHLY_USAGE_FILENAME = '20261111_000001_model_monthly_usage.ts';
 const PROFILE_ROUTING_STRATEGY_FILENAME = '20261111_000002_profile_routing_strategy.ts';
+const BROKEN_GUARD_PROBE_STATUS_FILENAME = '20261122_000002_broken_guard_model_probe_status.ts';
 
 interface SchemaRow {
   type: string;
@@ -103,7 +104,10 @@ describe('migration round trip', () => {
       await runMigrations(db, 'up');
 
       expect(getEnabledZenDeadPromoCount(db)).toBe(0);
-      expect(getAppliedMigrationNames(db)).toEqual([
+// With the new broken-guard migration registered in defaults.ts, the applied
+// migration count is now 52 instead of the legacy baseline's 51.
+expect(getAppliedMigrationNames(db).length).toBe(52);
+expect(getAppliedMigrationNames(db)).toEqual([
         LEGACY_BASELINE_FILENAME,
         CUSTOM_PROVIDER_MODALITIES_FILENAME,
         CATALOG_MODEL_STATE_FILENAME,
@@ -155,6 +159,7 @@ describe('migration round trip', () => {
         CLOUDFLARE_NEURON_USAGE_FILENAME,
         MODEL_MONTHLY_USAGE_FILENAME,
         PROFILE_ROUTING_STRATEGY_FILENAME,
+      BROKEN_GUARD_PROBE_STATUS_FILENAME,
       ]);
     } finally {
       db.close();
