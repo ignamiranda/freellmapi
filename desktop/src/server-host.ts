@@ -7,6 +7,7 @@
 // The server sources live in this same repo (../../server). Keep these
 // relative imports in sync with the repo-root default in main.ts.
 import '../../server/src/env.js';
+import path from 'node:path';
 import crypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
