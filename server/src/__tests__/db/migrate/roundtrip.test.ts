@@ -105,9 +105,12 @@ describe('migration round trip', () => {
       await runMigrations(db, 'up');
 
       expect(getEnabledZenDeadPromoCount(db)).toBe(0);
-// With the new broken-guard migration registered in defaults.ts, the applied
-// migration count is now 52 instead of the legacy baseline's 51.
-expect(getAppliedMigrationNames(db).length).toBe(52);
+// With the new broken-guard and key-verification migrations registered in
+// defaults.ts, the applied migration count is now 53 instead of the legacy
+// baseline's 51. The upstream v0.16.38 tag added key_verification_basis
+// (20261105_000001_key_verification_basis.ts) and the guard commit added
+// broken_guard_model_probe_status (20261122_000002_broken_guard_model_probe_status.ts).
+expect(getAppliedMigrationNames(db).length).toBe(53);
 expect(getAppliedMigrationNames(db)).toEqual([
         LEGACY_BASELINE_FILENAME,
         CUSTOM_PROVIDER_MODALITIES_FILENAME,
