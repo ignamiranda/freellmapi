@@ -112,6 +112,47 @@ describe('Fallback API', () => {
     expect(afterPrune.body.models.find((m: any) => m.modelDbId === target.id).used).toBe(168);
   });
 
+  it('GET /api/fallback/token-usage excludes budget-less models from totalUsed but keeps their per-model usage', async () => {
+    const db = getDb();
+    // A key puts nvidia in the population; its catalog rows carry a
+    // rate-limit label ('free · 40 RPM'), which parses to no token budget.
+    const secret = encrypt('budget-total-test-key');
+    db.prepare(`
+      INSERT INTO api_keys (platform, label, encrypted_key, iv, auth_tag, status, enabled)
+      VALUES ('nvidia', 'budget-total', ?, ?, ?, 'healthy', 1)
+    `).run(secret.encrypted, secret.iv, secret.authTag);
+
+    // The seeded catalog gives nvidia models a parsed budget, so make one
+    // budget-less deterministically: a rate-limit label parses to no budget.
+    const seeded = await request(app, 'GET', '/api/fallback/token-usage');
+    const anyNvidia = seeded.body.models.find((m: any) => m.platform === 'nvidia');
+    expect(anyNvidia).toBeDefined();
+    db.prepare('UPDATE models SET monthly_token_budget = ? WHERE id = ?').run('free · 40 RPM', anyNvidia.modelDbId);
+
+    const before = await request(app, 'GET', '/api/fallback/token-usage');
+    expect(before.status).toBe(200);
+    const freeModel = before.body.models.find((m: any) => m.platform === 'nvidia' && m.budget === 0);
+    expect(freeModel).toBeDefined();
+    const budgetedModel = before.body.models.find((m: any) => m.platform === 'groq' && m.budget > 0);
+    expect(budgetedModel).toBeDefined();
+
+    db.prepare(`
+      INSERT INTO requests (platform, model_id, key_id, status, input_tokens, output_tokens, latency_ms, error, request_type)
+      VALUES ('nvidia', ?, NULL, 'success', 7000, 5000, 10, NULL, 'chat')
+    `).run(freeModel.modelId);
+    db.prepare(`
+      INSERT INTO requests (platform, model_id, key_id, status, input_tokens, output_tokens, latency_ms, error, request_type)
+      VALUES ('groq', ?, NULL, 'success', 200, 100, 10, NULL, 'chat')
+    `).run(budgetedModel.modelId);
+
+    const after = await request(app, 'GET', '/api/fallback/token-usage');
+    // Per-model usage still reports the budget-less model's tokens...
+    expect(after.body.models.find((m: any) => m.modelDbId === freeModel.modelDbId).used).toBe(freeModel.used + 12000);
+    // ...but the headline total only moves by the budgeted model's usage.
+    expect(after.body.totalUsed).toBe(before.body.totalUsed + 300);
+    expect(after.body.totalBudget).toBe(before.body.totalBudget);
+  });
+
   // The budget bar's legend follows this payload's order. Chain priority is
   // seeded provider by provider, so ordering by it read as "grouped by
   // provider" on the dashboard (#1243); the legend wants smartest first.
