@@ -634,9 +634,15 @@ fallbackRouter.get('/token-usage', (_req: Request, res: Response) => {
     };
   });
 
-  // Total budget counts all models (both enabled and disabled — they contribute to the pool)
+  // The two totals deliberately cover different populations. Total budget
+  // counts all models (both enabled and disabled — they contribute to the
+  // pool), while used counts only the models that supply that budget: a
+  // model with no published token budget (a rate-limit-only free tier, say)
+  // still reports its usage per-model below, but subtracting it from a
+  // budget it never contributed to drains the headline on models the bar
+  // does not draw.
   const totalBudget = modelBudgets.reduce((s, m) => s + m.budget, 0);
-  const totalUsed = modelBudgets.reduce((s, m) => s + m.used, 0);
+  const totalUsed = modelBudgets.reduce((s, m) => s + (m.budget > 0 ? m.used : 0), 0);
 
   res.json({
     totalBudget,
