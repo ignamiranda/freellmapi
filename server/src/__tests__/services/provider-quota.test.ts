@@ -2,7 +2,9 @@ import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vite
 import { initDb, getDb } from '../../db/index.js';
 import {
   recordQuotaObservation,
+  recordQuotaObservationsFromResponse,
   getQuotaStateForKeys,
+  getKeyQuotaHeadroom,
   parseQuotaObservationsFromResponse,
   inferQuotaPoolKey,
 } from '../../services/provider-quota.js';
@@ -527,5 +529,94 @@ describe('provider-quota: error-body observations carry a bounded reset', () => 
     const row = readState('groq', 11, 'groq::account', 'requests');
     expect(row).toBeDefined();
     expect(Date.parse(row!.resetAt!)).toBeGreaterThan(Date.now() + 110 * 1000);
+  });
+});
+
+describe('provider-quota: a success clears an error-sourced 0', () => {
+  beforeAll(() => {
+    process.env.ENCRYPTION_KEY = '0'.repeat(64);
+    initDb(':memory:');
+  });
+
+  beforeEach(() => {
+    getDb().prepare('DELETE FROM provider_quota_state').run();
+    getDb().prepare('DELETE FROM provider_quota_observations').run();
+  });
+
+  function recordError(keyId: number) {
+    recordQuotaObservation({
+      platform: 'groq', keyId, remaining: 0, source: 'error_body', confidence: 0.55,
+      resetAt: new Date(Date.now() + 2 * 60 * 1000).toISOString(),
+    });
+  }
+
+  it('clears the stored 0 back to unknown after a successful response', () => {
+    recordError(21);
+    expect(readState('groq', 21, 'groq::account', 'requests')!.remaining).toBe(0);
+
+    recordQuotaObservationsFromResponse(new Response(null, { status: 200 }), { platform: 'groq', keyId: 21 });
+
+    // Cleared in storage, not just masked at read time.
+    expect(readState('groq', 21, 'groq::account', 'requests')!.remaining).toBeNull();
+    const row = getQuotaStateForKeys({ normalizeExpired: false }).find(s => s.platform === 'groq' && s.keyId === 21);
+    expect(row!.remaining).toBeNull();
+  });
+
+  it('never clears a measured 0 with a real limit', () => {
+    recordQuotaObservation({
+      platform: 'groq', keyId: 22, limit: 100, remaining: 0, source: 'header', confidence: 1,
+      resetAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+    });
+
+    recordQuotaObservationsFromResponse(new Response(null, { status: 200 }), { platform: 'groq', keyId: 22 });
+
+    expect(readState('groq', 22, 'groq::account', 'requests')!.remaining).toBe(0);
+  });
+
+  it('clears pool-mates drawing from the same quota pool', () => {
+    recordError(23);
+    recordError(24);
+
+    recordQuotaObservationsFromResponse(new Response(null, { status: 200 }), { platform: 'groq', keyId: 23 });
+
+    expect(readState('groq', 23, 'groq::account', 'requests')!.remaining).toBeNull();
+    expect(readState('groq', 24, 'groq::account', 'requests')!.remaining).toBeNull();
+  });
+
+  it('does not clear an error state in a different pool', () => {
+    recordError(25);
+    recordQuotaObservation({
+      platform: 'groq', keyId: 26, quotaPoolKey: 'groq::other', remaining: 0,
+      source: 'error_body', confidence: 0.55,
+      resetAt: new Date(Date.now() + 2 * 60 * 1000).toISOString(),
+    });
+
+    recordQuotaObservationsFromResponse(new Response(null, { status: 200 }), { platform: 'groq', keyId: 25 });
+
+    expect(readState('groq', 25, 'groq::account', 'requests')!.remaining).toBeNull();
+    expect(readState('groq', 26, 'groq::other', 'requests')!.remaining).toBe(0);
+  });
+
+  it('leaves routing headroom unchanged across a clear', () => {
+    recordQuotaObservation({
+      platform: 'groq', keyId: 27, limit: 100, remaining: 50, source: 'header', confidence: 1,
+      resetAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+    });
+    recordError(28);
+    const before = getKeyQuotaHeadroom('groq');
+
+    recordQuotaObservationsFromResponse(new Response(null, { status: 200 }), { platform: 'groq', keyId: 28 });
+
+    const after = getKeyQuotaHeadroom('groq');
+    expect(after.get(27)).toBe(before.get(27));
+    expect(after.has(28)).toBe(false);
+  });
+
+  it('an error response does not clear the state', () => {
+    recordError(29);
+
+    recordQuotaObservationsFromResponse(new Response(null, { status: 429 }), { platform: 'groq', keyId: 29 });
+
+    expect(readState('groq', 29, 'groq::account', 'requests')!.remaining).toBe(0);
   });
 });
