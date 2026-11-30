@@ -494,9 +494,45 @@ export function recordQuotaObservationsFromResponse(
   response: Response,
   opts: Pick<QuotaObservationInput, 'platform' | 'modelId' | 'quotaPoolKey' | 'keyId' | 'providerAccountId' | 'endpoint'> = {},
 ): ProviderQuotaObservation[] {
-  return parseQuotaObservationsFromResponse(response, opts)
+  const recorded = parseQuotaObservationsFromResponse(response, opts)
     .map(recordQuotaObservation)
     .filter((row): row is ProviderQuotaObservation => row !== null);
+  if (response.status >= 200 && response.status < 300) {
+    clearErrorRequestQuotaStateOnSuccess(opts);
+  }
+  return recorded;
+}
+
+/** A successful response is proof the pool serves, so an error-sourced,
+ *  limit-less 0 anywhere in the same quota pool is stale the moment it lands —
+ *  clear it back to unknown in storage, not just at read time. The pool is the
+ *  shared quota bucket, so every key drawing from it clears together; states
+ *  in other pools are untouched. Measured states (any real limit, any
+ *  non-error source) are never touched: a genuine exhaustion keeps its 0
+ *  until its own reset or a measured update. */
+function clearErrorRequestQuotaStateOnSuccess(
+  opts: Pick<QuotaObservationInput, 'platform' | 'modelId' | 'quotaPoolKey' | 'keyId' | 'providerAccountId' | 'endpoint'>,
+): void {
+  const context = extractContext(opts);
+  if (!context) return;
+  let result;
+  try {
+    result = getDb().prepare(`
+      UPDATE provider_quota_state
+         SET remaining_value = NULL,
+             reset_at = NULL,
+             updated_at = ?
+       WHERE platform = ?
+         AND quota_pool_key = ?
+         AND metric = 'requests'
+         AND source = 'error_body'
+         AND limit_value IS NULL
+         AND remaining_value = 0
+    `).run(toSqliteUtc(isoNow()), context.platform, context.quotaPoolKey);
+  } catch {
+    return;
+  }
+  if (result.changes > 0) invalidateKeyQuotaHeadroom(context.platform);
 }
 
 // The router needs a smaller view than the panel's joined observation rows:
