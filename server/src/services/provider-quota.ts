@@ -312,6 +312,13 @@ export function inferQuotaPoolKey(platform: Platform, modelId?: string | null): 
   return inferPoolForPlatform(platform, modelId);
 }
 
+// Bounded lifetimes for error-body quota observations that carry no
+// provider-stated reset. They mirror the cooldown behaviour in ratelimit.ts
+// (COOLDOWN_DURATIONS' first step; PAYMENT_REQUIRED_COOLDOWN_MS) so the
+// panel's idea of "benched" ages out on the same clock as routing's.
+const ERROR_BODY_RATE_LIMIT_RESET_MS = 2 * 60 * 1000;
+const ERROR_BODY_PAYMENT_RESET_MS = 24 * 60 * 60 * 1000;
+
 export function parseQuotaObservationsFromResponse(
   response: Response,
   opts: Pick<QuotaObservationInput, 'platform' | 'modelId' | 'quotaPoolKey' | 'keyId' | 'providerAccountId' | 'endpoint'> = {},
@@ -343,12 +350,19 @@ export function parseQuotaObservationsFromResponse(
       && !observations.some(row => row.metric === 'requests' && row.remaining != null)) {
     // A cooldown alone is not proof of an exhausted daily request allowance.
     // Keep it as lower-confidence error evidence; do not overwrite quota headers.
+    // With no Retry-After the error carries no balance information at all, so
+    // the 0 must not sit in the panel forever: give it the bounded lifetime
+    // ratelimit.ts gives the matching cooldown (first ladder step for a 429,
+    // the payment-required day for a 402). A repeat error renews the window.
+    const fallbackResetMs = response.status === 402
+      ? ERROR_BODY_PAYMENT_RESET_MS
+      : ERROR_BODY_RATE_LIMIT_RESET_MS;
     observations.push({
       ...base,
       metric: 'requests',
       limit: null,
       remaining: 0,
-      resetAt: retryAfterMs == null ? null : new Date(Date.now() + retryAfterMs).toISOString(),
+      resetAt: new Date(Date.now() + (retryAfterMs ?? fallbackResetMs)).toISOString(),
       retryAfterMs,
       resetStrategy: 'unknown',
       source: 'error_body',
@@ -620,7 +634,11 @@ export function getQuotaStateForKeys(options: { normalizeExpired?: boolean } = {
   const now = Date.now();
   return rows.map(row => {
     const resetAt = row.resetAt?.includes('T') ? row.resetAt : row.resetAt?.replace(' ', 'T') + 'Z';
-    return row.resetAt && Date.parse(resetAt) < now
+    // Rows recorded before error-body observations carried a bounded reset
+    // have no reset to expire against: an error-sourced, limit-less 0 is a
+    // stale bench, not a measured balance, so read it as expired too.
+    const legacyStuck = !row.resetAt && row.source === 'error_body' && row.limit == null && row.remaining === 0;
+    return (row.resetAt && Date.parse(resetAt) < now) || legacyStuck
       ? { ...row, remaining: row.limit, resetAt: null } : row;
   });
 }

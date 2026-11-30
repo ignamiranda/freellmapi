@@ -436,3 +436,96 @@ describe('provider quota snapshot reliability', () => {
     expect(getQuotaStateForKeys({normalizeExpired:false})[0].remaining).toBe(0);
   });
 });
+
+describe('provider-quota: error-body observations carry a bounded reset', () => {
+  beforeAll(() => {
+    process.env.ENCRYPTION_KEY = '0'.repeat(64);
+    initDb(':memory:');
+  });
+
+  beforeEach(() => {
+    getDb().prepare('DELETE FROM provider_quota_state').run();
+    getDb().prepare('DELETE FROM provider_quota_observations').run();
+  });
+
+  it('gives a headerless 429 a bounded reset instead of a permanent 0', () => {
+    const before = Date.now();
+    const obs = parseQuotaObservationsFromResponse(new Response(null, { status: 429 }), { platform: 'groq', keyId: 1 });
+    const err = obs.find(o => o.source === 'error_body');
+    expect(err).toBeDefined();
+    expect(err!.remaining).toBe(0);
+    expect(err!.limit).toBeNull();
+    expect(err!.resetAt).not.toBeNull();
+    const resetMs = Date.parse(err!.resetAt!) - before;
+    // First step of the gateway cooldown ladder (ratelimit.ts): two minutes.
+    expect(resetMs).toBeGreaterThan(60 * 1000);
+    expect(resetMs).toBeLessThanOrEqual(2 * 60 * 1000 + 1000);
+  });
+
+  it('gives a headerless 402 the payment-required day instead of a permanent 0', () => {
+    const before = Date.now();
+    const obs = parseQuotaObservationsFromResponse(new Response(null, { status: 402 }), { platform: 'groq', keyId: 1 });
+    const err = obs.find(o => o.source === 'error_body');
+    expect(err).toBeDefined();
+    expect(err!.remaining).toBe(0);
+    expect(err!.resetAt).not.toBeNull();
+    const resetMs = Date.parse(err!.resetAt!) - before;
+    // ratelimit.ts benches a 402 for a day: it needs a top-up, not a window.
+    expect(resetMs).toBeGreaterThan(23 * 60 * 60 * 1000);
+    expect(resetMs).toBeLessThanOrEqual(24 * 60 * 60 * 1000 + 1000);
+  });
+
+  it('keeps a Retry-After reset on a 429 exactly as the provider stated', () => {
+    const before = Date.now();
+    const obs = parseQuotaObservationsFromResponse(new Response(null, { status: 429, headers: { 'retry-after': '30' } }), { platform: 'groq', keyId: 1 });
+    const err = obs.find(o => o.source === 'error_body');
+    expect(err).toBeDefined();
+    const resetMs = Date.parse(err!.resetAt!) - before;
+    expect(resetMs).toBeGreaterThan(29 * 1000);
+    expect(resetMs).toBeLessThanOrEqual(30 * 1000 + 1000);
+  });
+
+  it('reads a legacy reset-less error 0 as expired, not exhausted', () => {
+    getDb().prepare(`
+      INSERT INTO provider_quota_state
+        (platform, key_id, quota_pool_key, metric, limit_value, remaining_value, reset_at, source, confidence)
+      VALUES ('groq', 7, 'groq::account', 'requests', NULL, 0, NULL, 'error_body', 0.55)
+    `).run();
+    const row = getQuotaStateForKeys().find(s => s.platform === 'groq' && s.keyId === 7);
+    expect(row).toBeDefined();
+    expect(row!.remaining).toBeNull();
+    // Display normalization never rewrites the stored observation.
+    expect(readState('groq', 7, 'groq::account', 'requests')!.remaining).toBe(0);
+  });
+
+  it('does not expire a reset-less measured state', () => {
+    getDb().prepare(`
+      INSERT INTO provider_quota_state
+        (platform, key_id, quota_pool_key, metric, limit_value, remaining_value, reset_at, source, confidence)
+      VALUES ('groq', 8, 'groq::account', 'requests', 100, 0, NULL, 'header', 1)
+    `).run();
+    const row = getQuotaStateForKeys().find(s => s.platform === 'groq' && s.keyId === 8);
+    expect(row).toBeDefined();
+    expect(row!.remaining).toBe(0);
+  });
+
+  it('no longer reports 0 once the bounded reset has passed', () => {
+    getDb().prepare(`
+      INSERT INTO provider_quota_state
+        (platform, key_id, quota_pool_key, metric, limit_value, remaining_value, reset_at, source, confidence)
+      VALUES ('groq', 9, 'groq::account', 'requests', NULL, 0, ?, 'error_body', 0.55)
+    `).run(new Date(Date.now() - 60 * 1000).toISOString());
+    const row = getQuotaStateForKeys().find(s => s.platform === 'groq' && s.keyId === 9);
+    expect(row).toBeDefined();
+    expect(row!.remaining).toBeNull();
+    expect(row!.resetAt).toBeNull();
+  });
+
+  it('a repeat error renews the bounded window', () => {
+    recordQuotaObservation({ platform: 'groq', keyId: 11, remaining: 0, source: 'error_body', confidence: 0.55, resetAt: new Date(Date.now() + 60 * 1000).toISOString() });
+    recordQuotaObservation({ platform: 'groq', keyId: 11, remaining: 0, source: 'error_body', confidence: 0.55, resetAt: new Date(Date.now() + 120 * 1000).toISOString(), observedAt: new Date(Date.now() + 1000).toISOString() });
+    const row = readState('groq', 11, 'groq::account', 'requests');
+    expect(row).toBeDefined();
+    expect(Date.parse(row!.resetAt!)).toBeGreaterThan(Date.now() + 110 * 1000);
+  });
+});
